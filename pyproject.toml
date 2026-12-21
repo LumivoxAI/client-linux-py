@@ -1,0 +1,58 @@
+[project]
+name = "client-linux-py"
+version = "0.1.0"
+description = "Linux Python client for the Lumivox voice assistant"
+requires-python = ">=3.13,<3.15"
+readme = "README.md"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "lumivox-core @ git+https://github.com/LumivoxAI/core.git@master",
+    "lumivox-devicelab @ git+https://github.com/LumivoxAI/devicelab.git@master",
+    "lumivox-wakelab @ git+https://github.com/LumivoxAI/wakelab.git@master",
+]
+
+[project.urls]
+Source = "https://github.com/LumivoxAI/client-linux-py"
+Issues = "https://github.com/LumivoxAI/client-linux-py/issues"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.18,<2",
+    "pytest>=9,<10",
+    "ruff>=0.14,<0.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.ruff.lint.isort]
+length-sort = true
+
+[tool.mypy]
+files = ["src/client_linux_py", "tests"]
+python_version = "3.13"
+strict = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["onnxruntime"]
+ignore_missing_imports = true
