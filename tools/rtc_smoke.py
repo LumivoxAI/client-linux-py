@@ -1,0 +1,221 @@
+"""Workspace-only acceptance: synthetic PipeWire graph, private SFU, research hub and test agent."""
+
+import os
+import signal
+import asyncio
+import secrets
+import subprocess
+from uuid import uuid4
+from pathlib import Path
+from contextlib import AsyncExitStack
+from collections.abc import Callable
+
+import numpy as np
+import livekit.api as api
+from livekit import rtc
+from lumivox_research.devices import DeviceHub
+
+URL = "ws://127.0.0.1:17880"
+
+
+async def until(check: Callable[[], bool]) -> None:
+    async with asyncio.timeout(10):
+        while not check():
+            await asyncio.sleep(0.05)
+
+
+async def terminate(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        process.terminate()
+        await process.communicate()
+
+
+async def wait_for_mic() -> None:
+    async with api.LiveKitAPI(URL, "devkey", "secret") as admin, asyncio.timeout(6):
+        while True:
+            for room in (await admin.room.list_rooms(api.ListRoomsRequest())).rooms:
+                participants = await admin.room.list_participants(api.ListParticipantsRequest(room=room.name))
+                if any(peer.tracks for peer in participants.participants):
+                    return
+            await asyncio.sleep(0.05)
+
+
+async def main() -> None:
+    if os.environ.get("LUMIVOX_ISOLATED_PIPEWIRE") != "1":
+        raise RuntimeError("Run just rtc-smoke inside the isolated launcher")
+    os.environ["LIVEKIT_URL"] = URL
+    device = str(uuid4())
+    secret = secrets.token_hex(32)
+    root = Path.home()
+    async with AsyncExitStack() as stack:
+        sfu = await asyncio.create_subprocess_exec(
+            "../data/tools/livekit-1.14.1/livekit-server",
+            "--dev",
+            "--bind",
+            "127.0.0.1",
+            "--config-body",
+            "port: 17880\nrtc:\n  tcp_port: 17881\n  udp_port: 17882",
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stack.push_async_callback(terminate, sfu)
+        hub = DeviceHub(credentials={device: secret}, directory=root / "hub")
+        await hub.start(0)
+        port = hub.port
+        stack.push_async_callback(hub.close)
+        config = root / "test.toml"
+        config.write_text(f'''name="isolated"
+device_id="{device}"
+url="ws://127.0.0.1:{hub.port}"
+follow_up=2.0
+[settings]
+microphone="lumivox.isolated.mic"
+speaker="lumivox.isolated.speaker"
+''')
+        client = await asyncio.create_subprocess_exec(
+            ".venv/bin/lumivox-client",
+            "--config",
+            str(config),
+            "run",
+            env={**os.environ, "LUMIVOX_DEVICE_TOKEN": secret},
+        )
+        stack.push_async_callback(terminate, client)
+        await until(lambda: bool(hub.snapshot()) and hub.snapshot()[0]["online"])
+        assert sfu.returncode is None and not hub.snapshot()[0]["active"]
+        settings = hub.snapshot()[0]["settings"]
+        await hub.configure(device, dict(settings, muted=True))
+        await until(lambda: hub.snapshot()[0]["revision"] == 1)
+        client.send_signal(signal.SIGUSR1)
+        await asyncio.sleep(0.25)
+        assert not hub.snapshot()[0]["active"]
+        await hub.configure(device, dict(settings, volume=0.8))
+        await until(lambda: hub.snapshot()[0]["revision"] == 2)
+        client.send_signal(signal.SIGUSR1)
+        await until(lambda: hub.snapshot()[0]["active"])
+        async with api.LiveKitAPI(URL, "devkey", "secret") as admin:
+            async with asyncio.timeout(8):
+                rooms = (await admin.room.list_rooms(api.ListRoomsRequest())).rooms
+                while not rooms:
+                    await asyncio.sleep(0.05)
+                    rooms = (await admin.room.list_rooms(api.ListRoomsRequest())).rooms
+            name = rooms[0].name
+        grant = (
+            api.AccessToken("devkey", "secret")
+            .with_identity("test-agent")
+            .with_kind("agent")
+            .with_grants(api.VideoGrants(room_join=True, room=name, can_update_own_metadata=True))
+            .to_jwt()
+        )
+        room = rtc.Room()
+        incoming: asyncio.Future[rtc.AudioStream] = asyncio.get_running_loop().create_future()
+
+        @room.on("track_subscribed")
+        def receive(
+            track: rtc.Track, publication: rtc.RemoteTrackPublication, participant: rtc.RemoteParticipant
+        ) -> None:
+            if not incoming.done():
+                incoming.set_result(rtc.AudioStream(track, sample_rate=16000, num_channels=1, capacity=100))
+
+        await room.connect(URL, grant)
+        stack.push_async_callback(room.disconnect)
+        source = rtc.AudioSource(16000, 1, queue_size_ms=60)
+        stack.push_async_callback(source.aclose)
+        await room.local_participant.publish_track(rtc.LocalAudioTrack.create_audio_track("reply", source))
+        stream = await asyncio.wait_for(incoming, 5)
+        stack.push_async_callback(stream.aclose)
+        ports = subprocess.check_output(["pw-link", "-i"], text=True).splitlines()
+        mic = next(p for p in ports if p.startswith("lumivox.isolated.mic:"))
+        subprocess.run(["pw-link", "lumivox.isolated.feed:monitor_MONO", mic], check=True)
+        feed = await asyncio.create_subprocess_exec(
+            "pw-cat",
+            "-p",
+            "--raw",
+            "--target",
+            "lumivox.isolated.feed",
+            "--channels",
+            "1",
+            "--rate",
+            "48000",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+        )
+        stack.push_async_callback(terminate, feed)
+        injection = asyncio.create_task(
+            feed.communicate((8000 * np.sin(np.arange(48000) * 2 * np.pi * 500 / 48000)).astype("<i2").tobytes())
+        )
+        before = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.25)
+        # WebRTC may synthesize comfort silence even if the publisher never submits audio.
+        while before.done():
+            assert not np.any(np.frombuffer(before.result().frame.data, dtype="<i2")), "audio before agent readiness"
+            before = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+        await room.local_participant.set_attributes({"lumivox.ready": "1", "lk.agent.state": "listening"})
+        async with asyncio.timeout(6):
+            event = await before
+            while True:
+                wave = np.frombuffer(event.frame.data, dtype="<i2")
+                if np.max(wave) > 1000 and np.argmax(abs(np.fft.rfft(wave))) * 16000 == 500 * wave.size:
+                    break
+                event = await anext(stream)
+        await injection
+        print("mute + admission + 500 Hz uplink OK", flush=True)
+        await hub.configure(device, dict(settings, volume=0.6))
+        await until(lambda: hub.snapshot()[0]["revision"] == 3)
+        assert hub.snapshot()[0]["active"]
+        monitor = await asyncio.create_subprocess_exec(
+            "pw-cat",
+            "-r",
+            "--raw",
+            "--target",
+            "lumivox.isolated.speaker",
+            "--properties",
+            "{ stream.capture.sink = true }",
+            "--channels",
+            "1",
+            "--rate",
+            "16000",
+            "-",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        stack.push_async_callback(terminate, monitor)
+        assert monitor.stdout is not None
+        wave = (8000 * np.sin(np.arange(320) * 2 * np.pi * 900 / 16000)).astype("<i2")
+        frame = rtc.AudioFrame(wave.tobytes(), 16000, 1, 320)
+        await room.local_participant.set_attributes({"lk.agent.state": "speaking"})
+        for _ in range(35):
+            await source.capture_frame(frame)
+        async with asyncio.timeout(3):
+            while True:
+                wave = np.frombuffer(await monitor.stdout.readexactly(640), dtype="<i2")
+                if np.max(wave) > 500 and np.argmax(abs(np.fft.rfft(wave))) == 18:
+                    break
+        await room.local_participant.set_attributes({"lk.agent.state": "listening"})
+        await asyncio.sleep(1)
+        assert hub.snapshot()[0]["active"], "follow-up expired before playback finished"
+        async with asyncio.timeout(3):
+            await until(lambda: not hub.snapshot()[0]["active"])
+        print("live volume + 900 Hz downlink + follow-up expiry OK", flush=True)
+        for action in ("local", "remote", "disconnect"):
+            client.send_signal(signal.SIGUSR1)
+            await until(lambda: hub.snapshot()[0]["active"])
+            await wait_for_mic()
+            if action == "local":
+                client.send_signal(signal.SIGUSR2)
+            elif action == "remote":
+                await hub.stop(device)
+            else:
+                await hub.close()
+            await until(lambda: not hub.snapshot()[0]["active"])
+            print(f"{action} stop OK", flush=True)
+        replacement = DeviceHub(credentials={device: secret}, directory=root / "hub")
+        await replacement.start(port)
+        stack.push_async_callback(replacement.close)
+        await until(lambda: bool(replacement.snapshot()))
+        assert not replacement.snapshot()[0]["active"] and replacement.snapshot()[0]["revision"] == 3
+        print("remote stop + reconnect without replay OK", flush=True)
+        client.send_signal(signal.SIGINT)
+        assert await asyncio.wait_for(client.wait(), 6) == 0
+
+
+if __name__ == "__main__":
+    asyncio.run(asyncio.wait_for(main(), 40))

@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING, cast
+from collections.abc import Callable, Awaitable
+
+import numpy as np
+import numpy.typing as npt
+
+if TYPE_CHECKING:
+    from livekit import rtc
+
+PCM = npt.NDArray[np.int16]
+_READY_TIMEOUT_SECONDS = 20.0
+_AGENT_STATE_ATTRIBUTE = "lk.agent.state"
+
+
+async def converse(
+    url: str,
+    token: str,
+    source: asyncio.Queue[PCM],
+    play: Callable[[PCM], Awaitable[None]],
+    state: Callable[[str], None],
+) -> None:
+    """Publish bounded mono 16 kHz microphone PCM and play audio from the agent.
+
+    Source consumption starts only after the agent is ready and the local
+    microphone publication is subscribed. Input arrays are writable mono
+    16 kHz int16 PCM. Connection interruptions and agent departure fail closed.
+    """
+    from livekit import rtc
+
+    if source.maxsize <= 0:
+        raise ValueError("source queue must be bounded")
+
+    room = rtc.Room()
+    audio_source = rtc.AudioSource(16_000, 1)
+    microphone = rtc.LocalAudioTrack.create_audio_track("microphone", audio_source)
+    ready = asyncio.Event()
+    stopped = asyncio.Event()
+    mic_subscribed = asyncio.Event()
+    incoming_tracks: asyncio.Queue[rtc.RemoteAudioTrack] = asyncio.Queue(1)
+    ready_agents: dict[str, rtc.RemoteParticipant] = {}
+    agent_identity: str | None = None
+    last_state: str | None = None
+
+    def fail(*_: object) -> None:
+        stopped.set()
+
+    def is_agent(participant: rtc.RemoteParticipant) -> bool:
+        return participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+
+    def update_state(participant: rtc.RemoteParticipant) -> None:
+        nonlocal last_state
+        value = participant.attributes.get(_AGENT_STATE_ATTRIBUTE)
+        if is_agent(participant) and value in {"speaking", "listening", "thinking"} and value != last_state:
+            last_state = value
+            state(value)
+
+    def refresh_ready() -> None:
+        nonlocal agent_identity
+        if ready_agents and mic_subscribed.is_set():
+            agent_identity = sorted(ready_agents)[0]
+            ready.set()
+
+    def on_connected(participant: rtc.RemoteParticipant) -> None:
+        if not is_agent(participant):
+            return
+        update_state(participant)
+        if participant.attributes.get("lumivox.ready") == "1":
+            ready_agents[participant.identity] = participant
+        refresh_ready()
+
+    def on_attributes_changed(changed: dict[str, str], participant: rtc.RemoteParticipant) -> None:
+        if not is_agent(participant):
+            return
+        update_state(participant)
+        if changed.get("lumivox.ready") == "1":
+            ready_agents[participant.identity] = participant
+            refresh_ready()
+        elif "lumivox.ready" in changed:
+            ready_agents.pop(participant.identity, None)
+            if agent_identity == participant.identity:
+                fail()
+
+    def on_track_subscribed(
+        track: rtc.Track,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        if is_agent(participant) and track.kind == rtc.TrackKind.KIND_AUDIO:
+            if incoming_tracks.full():
+                fail()
+            else:
+                incoming_tracks.put_nowait(cast(rtc.RemoteAudioTrack, track))
+
+    def on_track_unsubscribed(
+        track: rtc.Track,
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ) -> None:
+        if is_agent(participant) and track.kind == rtc.TrackKind.KIND_AUDIO and agent_identity == participant.identity:
+            fail()
+
+    def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        if is_agent(participant):
+            ready_agents.pop(participant.identity, None)
+            if agent_identity == participant.identity:
+                fail()
+
+    room.on("participant_connected", on_connected)
+    room.on("participant_attributes_changed", on_attributes_changed)
+    room.on("track_subscribed", on_track_subscribed)
+    room.on("track_unsubscribed", on_track_unsubscribed)
+    room.on("participant_disconnected", on_participant_disconnected)
+    room.on("reconnecting", fail)
+    room.on("disconnected", fail)
+
+    sender: asyncio.Task[None] | None = None
+    receiver: asyncio.Task[None] | None = None
+    stop_waiter: asyncio.Task[bool] | None = None
+    try:
+        await asyncio.wait_for(room.connect(url, token), timeout=_READY_TIMEOUT_SECONDS)
+        # Publish updates the SDK's SID map after native acknowledgement. Cancelling
+        # that await can orphan a local_track_published event during immediate stop.
+        publishing = asyncio.create_task(
+            room.local_participant.publish_track(
+                microphone, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+            )
+        )
+        try:
+            publication = await asyncio.wait_for(asyncio.shield(publishing), timeout=_READY_TIMEOUT_SECONDS)
+        finally:
+            if not publishing.done():
+                await asyncio.wait_for(asyncio.gather(publishing, return_exceptions=True), timeout=2)
+        for participant in room.remote_participants.values():
+            on_connected(participant)
+
+        subscription_task = asyncio.create_task(publication.wait_for_subscription())
+        stop_waiter = asyncio.create_task(stopped.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {subscription_task, stop_waiter},
+                timeout=_READY_TIMEOUT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError("LiveKit agent did not subscribe to the microphone")
+            if stop_waiter in done and stopped.is_set():
+                raise ConnectionError("LiveKit connection or agent was lost before microphone subscription")
+            await subscription_task
+            mic_subscribed.set()
+            refresh_ready()
+        finally:
+            if not subscription_task.done():
+                subscription_task.cancel()
+            await asyncio.gather(subscription_task, return_exceptions=True)
+
+        ready_task = asyncio.create_task(ready.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {ready_task, stop_waiter},
+                timeout=_READY_TIMEOUT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                raise TimeoutError("LiveKit agent did not become ready")
+            if stop_waiter in done and stopped.is_set():
+                raise ConnectionError("LiveKit connection or agent was lost before readiness")
+        finally:
+            if not ready_task.done():
+                ready_task.cancel()
+            await asyncio.gather(ready_task, return_exceptions=True)
+        if stopped.is_set() or agent_identity is None:
+            raise ConnectionError("LiveKit conversation ended before the agent was ready")
+
+        async def send_microphone() -> None:
+            while True:
+                pcm = await source.get()
+                frame = rtc.AudioFrame(
+                    data=memoryview(pcm).cast("B"),
+                    sample_rate=16_000,
+                    num_channels=1,
+                    samples_per_channel=pcm.size,
+                )
+                await audio_source.capture_frame(frame)
+
+        async def receive_agent() -> None:
+            while True:
+                track = await incoming_tracks.get()
+                stream = rtc.AudioStream(track, sample_rate=16_000, num_channels=1, capacity=50)
+                try:
+                    async for event in stream:
+                        if stopped.is_set():
+                            raise ConnectionError("LiveKit agent disconnected")
+                        frame = event.frame
+                        await play(np.frombuffer(frame.data, dtype=np.int16))
+                finally:
+                    await stream.aclose()
+                raise ConnectionError("LiveKit agent audio stream ended")
+
+        sender = asyncio.create_task(send_microphone())
+        receiver = asyncio.create_task(receive_agent())
+        done, pending = await asyncio.wait({sender, receiver, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
+        for running in pending:
+            running.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if stopped.is_set():
+            raise ConnectionError("LiveKit connection or agent was lost")
+        await next(iter(done))
+    finally:
+        for task in (sender, receiver, stop_waiter):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (sender, receiver, stop_waiter) if task is not None),
+            return_exceptions=True,
+        )
+        try:
+            await room.disconnect()
+        finally:
+            await audio_source.aclose()

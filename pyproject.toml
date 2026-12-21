@@ -1,5 +1,5 @@
 [project]
-name = "client-linux-py"
+name = "lumivox-client-linux"
 version = "0.1.0"
 description = "Linux Python client for the Lumivox voice assistant"
 requires-python = ">=3.13,<3.15"
@@ -11,10 +11,16 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
+    "aiohttp>=3.13,<4",
+    "livekit==1.2.1",
+    "numpy>=2,<3",
     "lumivox-core @ git+https://github.com/LumivoxAI/core.git@master",
     "lumivox-devicelab @ git+https://github.com/LumivoxAI/devicelab.git@master",
     "lumivox-wakelab @ git+https://github.com/LumivoxAI/wakelab.git@master",
 ]
+
+[project.scripts]
+lumivox-client = "lumivox_client_linux.cli:main"
 
 [project.urls]
 Source = "https://github.com/LumivoxAI/client-linux-py"
@@ -28,11 +34,13 @@ build-backend = "uv_build"
 dev = [
     "mypy>=1.18,<2",
     "pytest>=9,<10",
+    "pytest-asyncio>=1,<2",
     "ruff>=0.14,<0.15",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 120
@@ -48,11 +56,11 @@ select = ["E", "F", "I"]
 length-sort = true
 
 [tool.mypy]
-files = ["src/client_linux_py", "tests"]
+files = ["src/lumivox_client_linux", "tests", "tools"]
 python_version = "3.13"
 strict = true
 warn_unreachable = true
 
 [[tool.mypy.overrides]]
-module = ["onnxruntime"]
+module = ["onnxruntime", "lumivox_research.devices", "livekit.api"]
 ignore_missing_imports = true

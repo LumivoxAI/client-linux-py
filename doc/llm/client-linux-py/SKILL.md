@@ -1,11 +1,12 @@
 ---
 name: client-linux-py
-description: Set up, verify or build the Lumivox Linux Python client checkout, including local workspace versus Git dependencies and ONNX Runtime conflicts. Not for server integration, direct device control or wake model tuning.
+description: Install, configure, run or verify the Lumivox Linux Python client with PipeWire, local WakeLab activation and a v1 LiveKit device hub. Not for running the server, training wake models or direct DSP work.
 ---
 
 # Lumivox Linux Python client
 
-The distribution is `client-linux-py`; import `client_linux_py`. It has no runnable command, public session API, server configuration or audio loop. Do not invent connection parameters or start recording. Core, Devicelab and WakeLab are dependencies, not active services.
+Distribution `lumivox-client-linux`, import `lumivox_client_linux`, command `lumivox-client`. Never start devices without permission. Never put credentials in configuration or logs.
 
-- [Setup and troubleshooting](references/setup.md): new checkout, local vs remote dependencies, missing native bindings or CPU provider.
-- [Development checks](references/checks.md): after setup, verify changes, refresh locks or build distributions.
+- [Setup and troubleshooting](references/setup.md): checkout, system bindings, workspace isolation or ONNX Runtime conflicts.
+- [Run](references/run.md): after setup, provision identity, connect, use manual or wake activation, stop and diagnose connectivity.
+- [Checks](references/checks.md): offline verification, private audio tests, locks and builds.
