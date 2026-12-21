@@ -2,6 +2,7 @@
 
 import os
 import signal
+import socket
 import asyncio
 import secrets
 import subprocess
@@ -43,6 +44,8 @@ async def wait_for_mic() -> None:
 async def main() -> None:
     if os.environ.get("LUMIVOX_ISOLATED_PIPEWIRE") != "1":
         raise RuntimeError("Run just rtc-smoke inside the isolated launcher")
+    # A full 64-chunk queue at this quantum covers only ~170 ms of native RTC startup.
+    subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "128"], check=True)
     os.environ["LIVEKIT_URL"] = URL
     device = str(uuid4())
     secret = secrets.token_hex(32)
@@ -71,17 +74,24 @@ follow_up=2.0
 microphone="lumivox.isolated.mic"
 speaker="lumivox.isolated.speaker"
 ''')
+        # Reserve a port without listening. Only the client gets this unreachable proxy.
+        blocked = stack.enter_context(socket.socket())
+        blocked.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{blocked.getsockname()[1]}"
+        keys = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+        proxies = dict.fromkeys(keys, proxy)
         client = await asyncio.create_subprocess_exec(
             ".venv/bin/lumivox-client",
             "--config",
             str(config),
             "run",
-            env={**os.environ, "LUMIVOX_DEVICE_TOKEN": secret},
+            env={**os.environ, **proxies, "LUMIVOX_DEVICE_TOKEN": secret},
         )
         stack.push_async_callback(terminate, client)
         await until(lambda: bool(hub.snapshot()) and hub.snapshot()[0]["online"])
         assert sfu.returncode is None and not hub.snapshot()[0]["active"]
         settings = hub.snapshot()[0]["settings"]
+        assert settings["aec"]
         await hub.configure(device, dict(settings, muted=True))
         await until(lambda: hub.snapshot()[0]["revision"] == 1)
         client.send_signal(signal.SIGUSR1)
@@ -89,7 +99,7 @@ speaker="lumivox.isolated.speaker"
         assert not hub.snapshot()[0]["active"]
         await hub.configure(device, dict(settings, volume=0.8))
         await until(lambda: hub.snapshot()[0]["revision"] == 2)
-        client.send_signal(signal.SIGUSR1)
+        await hub.management("start", device)
         await until(lambda: hub.snapshot()[0]["active"])
         async with api.LiveKitAPI(URL, "devkey", "secret") as admin:
             async with asyncio.timeout(8):
@@ -189,12 +199,25 @@ speaker="lumivox.isolated.speaker"
                 wave = np.frombuffer(await monitor.stdout.readexactly(640), dtype="<i2")
                 if np.max(wave) > 500 and np.argmax(abs(np.fft.rfft(wave))) == 18:
                     break
+        # Do not let an unread recording pipe stall the private graph during longer turns.
+        await terminate(monitor)
         await room.local_participant.set_attributes({"lk.agent.state": "listening"})
         await asyncio.sleep(1)
         assert hub.snapshot()[0]["active"], "follow-up expired before playback finished"
+        # No local speech. The agent hears a new turn before the two-second follow-up expires.
+        await room.local_participant.publish_data(b"start", reliable=True, topic="lumivox.user_speech")
+        await asyncio.sleep(2)
+        assert hub.snapshot()[0]["active"], "server speech lost at local expiry"
+        await room.local_participant.publish_data(b"end", reliable=True, topic="lumivox.user_speech")
+        await asyncio.sleep(2.2)
+        assert hub.snapshot()[0]["active"], "response grace lost"
+        await room.local_participant.set_attributes({"lk.agent.state": "speaking"})
+        for _ in range(20):
+            await source.capture_frame(frame)
+        await room.local_participant.set_attributes({"lk.agent.state": "listening"})
         async with asyncio.timeout(3):
             await until(lambda: not hub.snapshot()[0]["active"])
-        print("live volume + 900 Hz downlink + follow-up expiry OK", flush=True)
+        print("live volume + 900 Hz downlink + server speech + reply + follow-up expiry OK", flush=True)
         for action in ("local", "remote", "disconnect"):
             client.send_signal(signal.SIGUSR1)
             await until(lambda: hub.snapshot()[0]["active"])

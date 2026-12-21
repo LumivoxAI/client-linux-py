@@ -1,5 +1,7 @@
 # Setup and troubleshooting
 
+For normal use `just start` bootstraps the checkout. Check OS packages below and the local Marina classifier in Run before launching. The following explicit installation steps also work without that model or audio access.
+
 Use Linux with Git, uv, just and `/usr/bin/python3` at 3.13 or 3.14. For standalone use `git clone https://github.com/LumivoxAI/client-linux-py.git` outside the Lumivox workspace. Otherwise use its existing `client-linux-py` member. From the client directory:
 
 ```sh

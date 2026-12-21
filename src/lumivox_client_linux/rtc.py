@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import asyncio
 from typing import TYPE_CHECKING, cast
 from collections.abc import Callable, Awaitable
@@ -11,7 +12,9 @@ if TYPE_CHECKING:
     from livekit import rtc
 
 PCM = npt.NDArray[np.int16]
-_READY_TIMEOUT_SECONDS = 20.0
+_SIGNALING_TIMEOUT_SECONDS = 20.0
+# Server initialize_process_timeout is 90 s; include signaling and readiness propagation.
+ADMISSION_SECONDS = 95.0
 _AGENT_STATE_ATTRIBUTE = "lk.agent.state"
 
 
@@ -21,6 +24,10 @@ async def converse(
     source: asyncio.Queue[PCM],
     play: Callable[[PCM], Awaitable[None]],
     state: Callable[[str], None],
+    *,
+    admission_deadline: float | None = None,
+    admitted: Callable[[], None] | None = None,
+    user_speech: Callable[[bool], None] | None = None,
 ) -> None:
     """Publish bounded mono 16 kHz microphone PCM and play audio from the agent.
 
@@ -33,9 +40,24 @@ async def converse(
     if source.maxsize <= 0:
         raise ValueError("source queue must be bounded")
 
+    if admission_deadline is None:
+        admission_deadline = time.monotonic() + ADMISSION_SECONDS
+    loop = asyncio.get_running_loop()
+
+    def create_microphone() -> tuple[rtc.AudioSource, rtc.LocalAudioTrack]:
+        # Native WebRTC initialization can outlast the capture queue. Keep SDK timers on our loop.
+        source = rtc.AudioSource(16_000, 1, loop=loop)
+        return source, rtc.LocalAudioTrack.create_audio_track("microphone", source)
+
+    creating = asyncio.create_task(asyncio.to_thread(create_microphone))
+    try:
+        audio_source, microphone = await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        # A running native call cannot be cancelled. Release its handle without connecting.
+        audio_source, _ = await creating
+        await audio_source.aclose()
+        raise
     room = rtc.Room()
-    audio_source = rtc.AudioSource(16_000, 1)
-    microphone = rtc.LocalAudioTrack.create_audio_track("microphone", audio_source)
     ready = asyncio.Event()
     stopped = asyncio.Event()
     mic_subscribed = asyncio.Event()
@@ -55,13 +77,29 @@ async def converse(
         value = participant.attributes.get(_AGENT_STATE_ATTRIBUTE)
         if is_agent(participant) and value in {"speaking", "listening", "thinking"} and value != last_state:
             last_state = value
-            state(value)
+            if ready.is_set():
+                state(value)
 
     def refresh_ready() -> None:
         nonlocal agent_identity
-        if ready_agents and mic_subscribed.is_set():
+        if agent_identity is None and ready_agents and mic_subscribed.is_set():
             agent_identity = sorted(ready_agents)[0]
             ready.set()
+
+    def on_data(packet: rtc.DataPacket) -> None:
+        participant = packet.participant
+        if (
+            user_speech is not None
+            and agent_identity is not None
+            and not stopped.is_set()
+            and participant is not None
+            and participant is ready_agents.get(agent_identity)
+            and is_agent(participant)
+            and packet.topic == "lumivox.user_speech"
+            and packet.kind == rtc.DataPacketKind.KIND_RELIABLE
+            and packet.data in (b"start", b"end")
+        ):
+            user_speech(packet.data == b"start")
 
     def on_connected(participant: rtc.RemoteParticipant) -> None:
         if not is_agent(participant):
@@ -108,6 +146,7 @@ async def converse(
             if agent_identity == participant.identity:
                 fail()
 
+    room.on("data_received", on_data)
     room.on("participant_connected", on_connected)
     room.on("participant_attributes_changed", on_attributes_changed)
     room.on("track_subscribed", on_track_subscribed)
@@ -120,7 +159,7 @@ async def converse(
     receiver: asyncio.Task[None] | None = None
     stop_waiter: asyncio.Task[bool] | None = None
     try:
-        await asyncio.wait_for(room.connect(url, token), timeout=_READY_TIMEOUT_SECONDS)
+        await asyncio.wait_for(room.connect(url, token), timeout=_SIGNALING_TIMEOUT_SECONDS)
         # Publish updates the SDK's SID map after native acknowledgement. Cancelling
         # that await can orphan a local_track_published event during immediate stop.
         publishing = asyncio.create_task(
@@ -129,7 +168,7 @@ async def converse(
             )
         )
         try:
-            publication = await asyncio.wait_for(asyncio.shield(publishing), timeout=_READY_TIMEOUT_SECONDS)
+            publication = await asyncio.wait_for(asyncio.shield(publishing), timeout=_SIGNALING_TIMEOUT_SECONDS)
         finally:
             if not publishing.done():
                 await asyncio.wait_for(asyncio.gather(publishing, return_exceptions=True), timeout=2)
@@ -141,7 +180,7 @@ async def converse(
         try:
             done, _ = await asyncio.wait(
                 {subscription_task, stop_waiter},
-                timeout=_READY_TIMEOUT_SECONDS,
+                timeout=max(0.0, admission_deadline - time.monotonic()),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
@@ -160,7 +199,7 @@ async def converse(
         try:
             done, _ = await asyncio.wait(
                 {ready_task, stop_waiter},
-                timeout=_READY_TIMEOUT_SECONDS,
+                timeout=max(0.0, admission_deadline - time.monotonic()),
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if not done:
@@ -173,6 +212,10 @@ async def converse(
             await asyncio.gather(ready_task, return_exceptions=True)
         if stopped.is_set() or agent_identity is None:
             raise ConnectionError("LiveKit conversation ended before the agent was ready")
+        if admitted is not None:
+            admitted()
+        if last_state is not None:
+            state(last_state)
 
         async def send_microphone() -> None:
             while True:

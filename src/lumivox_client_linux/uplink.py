@@ -16,11 +16,21 @@ class Uplink(asyncio.Queue[PCM]):
         self.samples = 0
         self.tail: deque[PCM] = deque()
         self.silence = 0
+        self.truncated = False
 
     def offer(self, pcm: PCM, speech: bool) -> bool:
-        if self.samples + self.silence + pcm.size > self.LIMIT:
-            return False
         if not self.live and not speech:
+            # Waiting for a cold worker must not evict the command. Once a gap no
+            # longer fits, it can only be trailing silence, never an internal pause.
+            if self.truncated:
+                return True
+            if self.samples + self.silence + pcm.size > self.LIMIT:
+                if self.samples:
+                    self.truncated = True
+                    return True
+                self.tail.clear()
+                pcm = pcm[-self.CONTEXT :]
+                self.silence = 0
             self.tail.append(pcm)
             self.silence += pcm.size
             # Leading silence carries no command; retain onset context only.
@@ -28,6 +38,8 @@ class Uplink(asyncio.Queue[PCM]):
                 while self.tail and self.silence - self.tail[0].size >= self.CONTEXT:
                     self.silence -= self.tail.popleft().size
             return True
+        if self.truncated or self.samples + self.silence + pcm.size > self.LIMIT:
+            return False
         self._flush(self.silence)
         self.put_nowait(pcm)
         self.samples += pcm.size
@@ -45,7 +57,8 @@ class Uplink(asyncio.Queue[PCM]):
     async def get(self) -> PCM:
         if not self.live:
             self.live = True
-            self._flush(self.CONTEXT)
+            self.truncated = False
+            self._flush(self.CONTEXT if self.samples else 0)
         pcm = await super().get()
         self.samples -= pcm.size
         self.task_done()

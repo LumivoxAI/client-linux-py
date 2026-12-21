@@ -11,6 +11,7 @@ The parent workspace owns `uv.lock` and resolves the local Lumivox members. Clie
 
 | Recipe | Purpose |
 | --- | --- |
+| `just start` | Bootstrap/sync the client environment and run the [interactive client](usage.md); opens audio after authentication |
 | `just lock` / `just lock_check` | Update / verify the active lock |
 | `just fmt` / `just fmt_check` | Format / check formatting with Ruff |
 | `just lint` / `just lint_fix` | Inspect / fix lint findings |
@@ -20,5 +21,7 @@ The parent workspace owns `uv.lock` and resolves the local Lumivox members. Clie
 | `just build` | Build this package's sdist and wheel in `dist/` without workspace source overrides |
 
 Keep typed client code in `src/lumivox_client_linux/` and focused regression tests in `tests/`. See the [agent guide](../../AGENTS.md) for task handoff and documentation rules. Update both languages and the [consumer skill](../llm/client-linux-py/SKILL.md) with changes to documented behavior.
+
+The transport and bridge tests need the `openssl` CLI. They generate temporary self-signed certificates and use loopback sockets, not a deployed hub or the LAN.
 
 `just audio-smoke` launches private PipeWire and WirePlumber policy with virtual devices and WebRTC AEC. `just rtc-smoke` additionally needs the sibling research environment and SFU from `just -f ../research/justfile rtc-install`, with loopback ports 17880–17882 free. It starts a temporary hub and agent, checks admission, 500/900 Hz audio, mute, stop and reconnect. Both clear inherited environment variables for their child processes and need dbus-run-session and PipeWire CLI tools. No hardware or cloud services.

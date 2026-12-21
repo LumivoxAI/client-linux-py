@@ -1,46 +1,28 @@
-## Connect to a v1 device hub
+# Pair and run
 
-`lumivox-client` below is `.venv/bin/lumivox-client` in this checkout (`just client` also works). Only use `devices` and `run` with permission to access PipeWire. Run `lumivox-client devices` to list IDs. Create `~/.config/lumivox/client.toml` in a private directory. Replace the synthetic IDs with the selected IDs, not display names. Use `wss` outside loopback for both control and RTC.
+Only with permission to open PipeWire devices. `just start` from the client checkout bootstraps or syncs its own `.venv` and runs the client. For device-free initialization use `just postclone` then `just client id`. `just client` invokes `.venv/bin/lumivox-client`; put `--config FILE` before a subcommand for a separate installation. One process per config. Stop with Ctrl+C before editing.
 
-```toml
-name = "Desk"
-url = "ws://127.0.0.1:17433"
-follow_up = 5.0
+## First start
 
-[settings]
-microphone = "lumivox.isolated.mic"
-speaker = "lumivox.isolated.speaker"
-muted = false
-volume = 1.0
-aec = false
-```
+- Fresh `$XDG_CONFIG_HOME/lumivox/client.toml` (default `~/.config/lumivox/client.toml`) gets UUIDv4, hostname, preferences and `[wake]`. Old `.state.json` identity, applied settings and revision migrate once into TOML. Do not copy identity or credentials between installations.
+- Marina is local, **not bundled**: `/home/rean/projects/lumivox_ai/data/model/oww/marina/v2/marina_dnn_ex1000_64.onnx`, SHA-256 `277fe873654cdf40f8c8bc8a033fa941cc6fecad6d7edb805f416f0027287384`. If elsewhere, edit `wake.classifier_path` after `id`. For another trusted openWakeWord classifier (float32 `[1,N,96]` to `[1,1]`), supply its independently verified `classifier_sha256` and calibrate the generated policy (16 kHz samples). WakeLab verifies Silero v6.2.1 and openWakeWord features v0.5.1 under `wake.model_root` (default `$XDG_CACHE_HOME/lumivox/models` or `~/.cache/lumivox/models`); existing shared files are copied, missing dependencies downloaded before audio. For manual-only remove `[wake]` and both subtables. Existing files without wake stay manual.
+- Start either side first. Allow IPv4 mDNS `_lumivox._tcp.local.` (UDP 5353), hub WSS (normally TCP 17433), RTC WSS (TCP 17434) and the server's media ports. With multicast blocked set top-level `url = "wss://192.0.2.1:17433"` using the real server address. Empty `url` tries authenticated `last_url` then discovery; explicit URL disables discovery.
+- In a terminal compare all six digits with the pending client in the trusted server GUI. Only on a match type `y` and Enter and approve in the GUI. Never automate approval. The client stores a private adjacent `.credentials.json` with the certificate pin and token, checks the pin before authentication and for RTC, and reconnects automatically. On mismatch refuse. For a known certificate replacement, lost credentials or interrupted pairing after GUI approval, revoke the record in the GUI, run `just client reset`, then pair again. Reset keeps UUID and settings.
 
-1. `lumivox-client id` initializes an installation UUIDv4 without opening devices. Use `--config FILE` before the subcommand for a different installation. The adjacent `.state.json` file stores identity, last applied settings and revision; these override initial `[settings]`. Never clone provisioned state.
-2. Register this ID with the hub and supply the matching unique random secret (at least 32 printable ASCII characters) via `LUMIVOX_DEVICE_TOKEN`, not TOML or arguments. Start the hub, LiveKit SFU and compatible agent. The client needs no server API secret.
-3. `lumivox-client run` starts capture and reconnects automatically. Check the hub for the online name and applied settings. `run --activate` requests one manual conversation on initial connection. Send `kill -USR1 PID` to activate or `kill -USR2 PID` to stop locally using the printed client PID. Ctrl+C exits. Without `[wake]` activation is manual only; energy detection is used for interruption, not as a wake word.
+If `Invalid UTF-8` appears, the client discarded the whole answer. Ask the operator to compare the code again and enter `y` or `yes` only on a match. Empty input declines. The original three-minute deadline still applies.
 
-Idle PCM stays local. Only a matching grant, subscribed microphone and ready agent admit audio. The cold-start buffer is limited to 25 seconds; overflow aborts, never replays. Follow-up (`follow_up`, seconds, over 0 through 300) uses local playback timing, not the wake timestamp. Mute suppresses input; volume scales assistant speech only. Neither changes system controls. Changing routes, AEC or mute ends the conversation. AEC needs the PipeWire WebRTC plugin; its temporary source is visible to other applications. Connection loss discards the session. If offline, check the UUID/token pair, device IDs and hub address. For loopback signaling timeouts try removing HTTP(S)/ALL proxy variables only from the client process.
+## Operation
 
-## Optional local wake
+The microphone can stay live beyond `follow_up` when the selected ready agent signals user speech in the current conversation. Markers contain no text. A lost end holds for at most 30 seconds from start; a timely end allows up to 15 seconds for the reply. Audible playback restores normal follow-up timing. Stop, mute or disconnect takes priority. For a cut-off turn check `conversation_ended` → `reason`: `expired` is a timeout, `media_failed` an RTC failure, `local_stop` or `remote_stop` an explicit stop.
 
-Append the following only with a trusted classifier and calibrated policy. Replace the classifier path and digest with the independently verified SHA-256 of that ONNX file. Pre-provision `silero-vad/v6.2.1/silero_vad.onnx` and `openwakeword-features/v0.5.1/{melspectrogram,embedding_model}.onnx` under `model_root` using WakeLab’s `ensure_silero_vad_model` and `ensure_openwakeword_feature_models`. No downloads at startup. The openWakeWord classifier must accept float32 `[1,N,96]` and produce `[1,1]`. Sample counts are at 16 kHz. These numbers illustrate the schema, not deployment defaults.
+Keep proxy settings for model downloads. The client bypasses HTTP(S) and ALL proxies for local LiveKit signaling, including the pinned TLS bridge. Do not unset proxies in the parent shell or rely on `NO_PROXY` for the SDK.
 
-```toml
-[wake]
-classifier_path = "/opt/voice/models/hey-lumi.onnx"
-classifier_sha256 = "<trusted-lowercase-sha256>"
-model_root = "/var/cache/lumivox/models"
-max_retained_audio_samples = 160000
-[wake.vad]
-speech_threshold = 0.5
-silence_threshold = 0.35
-minimum_speech_samples = 4000
-minimum_silence_samples = 1600
-left_padding_samples = 480
-right_padding_samples = 480
-[wake.wake_policy]
-score_threshold = 0.4
-consecutive_score_count = 3
-silence_bridge_samples = 8000
-pre_roll_samples = 24000
-```
+For `capture_failed`, check `reason` in the terminal or the GUI error. Queue overflow, microphone restart or loss of the AEC route ends the conversation. Wait for the routes to recover before asking the operator to repeat the command. Never replay partial audio.
+
+New clients and configs missing `[settings].aec` default to PipeWire WebRTC echo cancellation. A saved `aec = false` survives restarts. Use **Эхоподавление** in the GUI to change it. Select the actual playback output as the reference. If audio startup fails with AEC enabled, check the PipeWire echo-cancel module and WebRTC plugin.
+
+Allow up to 95 seconds from grant for cold agent subscription and readiness, including an initial RTC connection limited to 20 seconds. The 25-second PCM limit is independent. Excess trailing silence is dropped, not replayed; speech overflow including internal pauses aborts the conversation.
+
+Verify the client is online in the GUI. Check available and actual routes. Empty IDs in `[settings]` independently take and persist the system default or the sole available device. Missing preferences temporarily use those rules without rewriting the preferred IDs. **Another mic can capture audio.** For sensitive rooms specify known `microphone` and `speaker` IDs (`just client devices`), set `microphone_fallback = false` and/or `speaker_fallback = false` before starting. Change preferences via GUI; the client persists them. Idle rescans every minute, not mid-dialogue. With missing audio the client stays online but cannot activate. Check PipeWire, WirePlumber and the selected IDs.
+
+Start from GUI or say “Марина”. Idle PCM stays local. `muted` suppresses input; `volume` (0–1) scales assistant audio only. Neither changes system controls. `aec` needs PipeWire WebRTC and creates a temporary visible source. `follow_up` is top-level seconds (0 < value ≤ 300). Control loss discards the conversation. For diagnostics `just client run --activate` requests one manual start; `kill -USR1 PID` starts and `kill -USR2 PID` stops a conversation. Only for explicit loopback `ws://127.0.0.1:17433` use a matching preregistered `LUMIVOX_DEVICE_TOKEN` (32+ printable ASCII characters) in the process environment; never put it in TOML or logs.

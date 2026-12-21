@@ -1,41 +1,12 @@
-"""Local Wakelab VAD and wake-word integration.
-
-The ``[wake]`` TOML table must provide ``classifier_path``, the trusted
-``classifier_sha256``, ``model_root``, ``vad`` and ``wake_policy`` tables.
-Model artifacts are never downloaded; provision the Silero and openWakeWord
-feature files in ``model_root`` before starting the client.
-
-Example table (policy values require calibration for your classifier)::
-
-    [wake]
-    classifier_path = "/opt/voice/models/hey-lumi.onnx"
-    # Replace with the independently trusted digest for this exact ONNX file.
-    classifier_sha256 = "<trusted-lowercase-sha256>"
-    model_root = "/var/cache/lumivox/models"
-    max_retained_audio_samples = 160000
-    [wake.vad]
-    speech_threshold = 0.5
-    silence_threshold = 0.35
-    minimum_speech_samples = 4000
-    minimum_silence_samples = 1600
-    left_padding_samples = 480
-    right_padding_samples = 480
-    [wake.wake_policy]
-    score_threshold = 0.4
-    consecutive_score_count = 3
-    silence_bridge_samples = 8000
-    pre_roll_samples = 24000
-
-Use ``Wake.from_config(config["wake"])``. Inputs to ``process`` are writable,
-mono, one-dimensional little-endian int16 PCM at 16 kHz. Returned PCM chunks
-may differ in size from input chunks.
-"""
+"""Provision, validate and warm local VAD and wake models before opening audio."""
 
 from __future__ import annotations
 
+import shutil
 import hashlib
 from typing import Any
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,7 +21,31 @@ from lumivox_core.logger import get_logger
 from lumivox_wakelab.vad import SileroVad, ensure_silero_vad_model
 from lumivox_wakelab.wakeword import OpenWakeWord, ensure_openwakeword_feature_models
 
+from .config import MODEL_ROOT
+
 PCM = NDArray[np.int16]
+
+
+def _seed(root: Path) -> None:
+    # The shared workstation already carries these assets in a legacy layout.
+    # Never modify those files. WakeLab checks the copies against its own manifests.
+    sources = {
+        "silero_vad/V6_2_1/silero_vad.onnx": "silero-vad/v6.2.1/silero_vad.onnx",
+        "oww/lib/melspectrogram.onnx": "openwakeword-features/v0.5.1/melspectrogram.onnx",
+        "oww/lib/embedding_model.onnx": "openwakeword-features/v0.5.1/embedding_model.onnx",
+    }
+    for source, target in sources.items():
+        src, dst = MODEL_ROOT / source, root / target
+        if not dst.exists() and src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=dst.parent) as temp:
+                with src.open("rb") as file:
+                    shutil.copyfileobj(file, temp)
+                temp.flush()
+                try:
+                    dst.hardlink_to(temp.name)
+                except FileExistsError:
+                    pass  # Another installation populated the same cache.
 
 
 class Wake:
@@ -63,7 +58,7 @@ class Wake:
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> Wake:
-        """Build and warm both backends without permitting model downloads."""
+        """Load a trusted local classifier; provision shared dependencies on cache miss."""
         required = {
             "classifier_path",
             "classifier_sha256",
@@ -92,9 +87,10 @@ class Wake:
         wake_policy = WakePolicyConfig(**wake_values)
         stream_config = StreamConfig(vad_policy, wake_policy, config["max_retained_audio_samples"])
         logger = get_logger(component="client-wake")
-        model_root = config["model_root"]
-        vad_path = ensure_silero_vad_model(model_root, logger=logger, allow_download=False)
-        feature_dir = ensure_openwakeword_feature_models(model_root, logger=logger, allow_download=False)
+        model_root = Path(config["model_root"])
+        _seed(model_root)
+        vad_path = ensure_silero_vad_model(model_root, logger=logger, allow_download=True)
+        feature_dir = ensure_openwakeword_feature_models(model_root, logger=logger, allow_download=True)
         vad = SileroVad.load(vad_path, logger=logger)
         wake: OpenWakeWord | None = None
         try:

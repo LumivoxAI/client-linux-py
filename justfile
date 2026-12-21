@@ -49,6 +49,13 @@ build:
 client *args:
     uv run --no-sync lumivox-client {{args}}
 
+# Bootstrap this checkout, then run one client for the selected installation.
+start:
+    #!/usr/bin/env bash
+    set -eu
+    if [[ ! -x .venv/bin/python ]]; then just postclone; else just sync; fi
+    exec .venv/bin/lumivox-client run
+
 audio-smoke:
     tools/isolated.sh .venv/bin/python tools/audio_smoke.py --microphone lumivox.isolated.mic --speaker lumivox.isolated.speaker
 

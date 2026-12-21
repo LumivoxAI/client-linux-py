@@ -5,14 +5,17 @@ import queue
 import asyncio
 import threading
 from typing import TypeAlias
+from dataclasses import replace
 
 import numpy as np
 import numpy.typing as npt
 from lumivox_devicelab import (
     AudioFormat,
+    DeviceError,
     CapturedChunk,
     PipelineError,
     CaptureHandler,
+    DeviceSnapshot,
     EchoCancelMicrophone,
     SpeakerDeviceDiscovery,
     SpeakerPlaybackPipeline,
@@ -28,18 +31,44 @@ _AUDIO_FORMAT = AudioFormat(sample_rate=16_000, channels=1)
 _CAPTURE_QUEUE_SIZE = 64
 
 
+def snapshots(logger: Logger) -> tuple[DeviceSnapshot, DeviceSnapshot]:
+    result = []
+    for provider in (MicrophoneDeviceDiscovery, SpeakerDeviceDiscovery):
+        try:
+            result.append(provider(logger=logger).snapshot())
+        except (DeviceError, OSError) as exc:
+            logger.warning("audio_discovery_failed", provider=provider.__name__, reason=type(exc).__name__)
+            result.append(DeviceSnapshot((), None))
+    return result[0], result[1]
+
+
+def describe(snapshot: DeviceSnapshot) -> list[dict[str, str]]:
+    return [{"id": device.id, "name": device.name} for device in snapshot.devices]
+
+
 def devices(logger: Logger) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    microphones = MicrophoneDeviceDiscovery(logger=logger).snapshot()
-    speakers = SpeakerDeviceDiscovery(logger=logger).snapshot()
-    return (
-        [{"id": device.id, "name": device.name} for device in microphones.devices],
-        [{"id": device.id, "name": device.name} for device in speakers.devices],
-    )
+    inputs, outputs = snapshots(logger)
+    return describe(inputs), describe(outputs)
+
+
+def choose(snapshot: DeviceSnapshot, preferred: str, fallback: bool) -> str:
+    if preferred:
+        if any(device.id == preferred for device in snapshot.devices):
+            return preferred
+        if not fallback:
+            return ""
+    if snapshot.default is not None:
+        return snapshot.default.id
+    return snapshot.devices[0].id if len(snapshot.devices) == 1 else ""
+
+
+class CaptureError(RuntimeError):
+    """Client-defined capture failure safe to display without device details."""
 
 
 class _Handler(CaptureHandler):
     def __init__(self) -> None:
-        self.chunks: queue.Queue[tuple[PCM, bool] | BaseException] = queue.Queue(_CAPTURE_QUEUE_SIZE)
+        self.chunks: queue.Queue[tuple[PCM, bool] | CaptureError] = queue.Queue(_CAPTURE_QUEUE_SIZE)
         self._started = False
         self._overflowed = threading.Event()
 
@@ -65,7 +94,7 @@ class _Handler(CaptureHandler):
                 self.chunks.get_nowait()
             except queue.Empty:
                 break
-        self.chunks.put_nowait(RuntimeError(message))
+        self.chunks.put_nowait(CaptureError(message))
 
     def on_stop(self, context: object, cause: BaseException | None) -> None:
         self._fail_closed("Microphone capture stopped unexpectedly" if cause is None else "Microphone capture failed")
@@ -89,39 +118,28 @@ class Audio:
         async with self._lock:
             if self._started or self._closed:
                 raise RuntimeError("Audio cannot be started in its current state")
-            if not self._settings.microphone or not self._settings.speaker:
-                raise ValueError("Microphone and speaker IDs must be selected")
-            try:
-                if self._settings.aec:
-                    self._aec = EchoCancelMicrophone(
-                        logger=self._logger,
-                        microphone_id=self._settings.microphone,
-                        speaker_id=self._settings.speaker,
-                    )
+            microphone = self._settings.microphone
+            speaker = self._settings.speaker
+            if microphone:
+                if self._settings.aec and speaker:
+                    self._aec = EchoCancelMicrophone(logger=self._logger, microphone_id=microphone, speaker_id=speaker)
                     await asyncio.to_thread(self._aec.start)
                     if not self._aec.status.ready:
-                        raise RuntimeError(f"AEC did not become ready: {self._aec.status.error}")
-                    input_id = self._aec.device_id
-                else:
-                    input_id = self._settings.microphone
+                        raise RuntimeError("AEC did not become ready")
+                    microphone = self._aec.device_id
                 self._capture = MicrophoneCapturePipeline(
                     logger=self._logger,
                     handler=self._handler,
                     audio_format=_AUDIO_FORMAT,
-                    device_id=input_id,
+                    device_id=microphone,
                     stream_name="Lumivox assistant input",
                     media_role="Communication",
                 )
+                await asyncio.to_thread(self._capture.start)
+            if speaker:
                 self._speaker = self._new_speaker()
                 await asyncio.to_thread(self._speaker.start)
-                await asyncio.to_thread(self._capture.start)
-                self._started = True
-            except BaseException as error:
-                try:
-                    await self._stop_resources()
-                except Exception as cleanup_error:
-                    error.add_note(f"Audio startup cleanup failed: {cleanup_error}")
-                raise
+            self._started = True
 
     def _new_speaker(self) -> SpeakerPlaybackPipeline:
         return SpeakerPlaybackPipeline(
@@ -144,16 +162,16 @@ class Audio:
                 break
             except queue.Empty:
                 continue
-        if isinstance(item, BaseException):
-            raise RuntimeError("Microphone capture failed") from item
+        if isinstance(item, CaptureError):
+            raise item
         samples, discontinuity = item
         if self._aec is not None and not self._aec.status.ready:
-            raise RuntimeError("AEC route lost")
+            raise CaptureError("AEC route lost")
         self.discontinuity = discontinuity
         if samples.dtype != np.dtype("<i2") or samples.ndim != 1 or not samples.flags.writeable:
-            raise RuntimeError("Devicelab returned PCM outside the mono S16LE contract")
+            raise CaptureError("Devicelab returned PCM outside the mono S16LE contract")
         if not samples.size:
-            raise RuntimeError("Devicelab returned empty PCM")
+            raise CaptureError("Devicelab returned empty PCM")
         return samples
 
     async def play(self, pcm: PCM) -> None:
@@ -164,6 +182,8 @@ class Audio:
         async with self._lock:
             speaker = self._speaker
             if speaker is None:
+                if not self._settings.speaker:
+                    return
                 speaker = self._new_speaker()
                 await asyncio.to_thread(speaker.start)
                 self._speaker = speaker
@@ -179,7 +199,7 @@ class Audio:
         async with self._lock:
             if self._speaker:
                 await asyncio.to_thread(self._speaker.set_volume, settings.volume)
-            self._settings = settings
+            self._settings = replace(self._settings, volume=settings.volume)
 
     def playing(self) -> bool:
         return self._speaker is not None and time.monotonic() < self._play_until
@@ -202,7 +222,7 @@ class Audio:
                     self._handler.chunks.get_nowait()
                 except queue.Empty:
                     break
-            self._handler.chunks.put_nowait(RuntimeError("Audio closed"))
+            self._handler.chunks.put_nowait(CaptureError("Audio closed"))
 
     async def _stop_resources(self) -> None:
         capture, self._capture = self._capture, None

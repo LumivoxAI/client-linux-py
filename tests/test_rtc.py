@@ -1,5 +1,6 @@
 import sys
 import asyncio
+import threading
 from types import SimpleNamespace
 from typing import Any
 from collections.abc import Callable, Awaitable
@@ -52,14 +53,16 @@ class FakePublication:
 
 
 class FakeAudioSource:
-    def __init__(self, sample_rate: int, num_channels: int) -> None:
+    def __init__(self, sample_rate: int, num_channels: int, *, loop: asyncio.AbstractEventLoop) -> None:
         self.frames: list[Any] = []
+        self.loop = loop
+        self.closed = threading.Event()
 
     async def capture_frame(self, frame: Any) -> None:
         self.frames.append(frame)
 
     async def aclose(self) -> None:
-        return
+        self.closed.set()
 
 
 class FakeRTC:
@@ -71,6 +74,9 @@ class FakeRTC:
 
     class ParticipantKind:
         PARTICIPANT_KIND_AGENT = "agent"
+
+    class DataPacketKind:
+        KIND_RELIABLE = 1
 
     class TrackKind:
         KIND_AUDIO = "audio"
@@ -126,7 +132,7 @@ async def test_timeout_does_not_consume_source_without_microphone_subscription(
     fake_livekit: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     FakeRTC.subscription_available = False
-    monkeypatch.setattr(client_rtc, "_READY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(client_rtc, "ADMISSION_SECONDS", 0.01)
     source: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(maxsize=1)
     pcm = np.array([1, 2], dtype=np.int16)
     source.put_nowait(pcm)
@@ -136,6 +142,121 @@ async def test_timeout_does_not_consume_source_without_microphone_subscription(
 
     assert source.get_nowait() is pcm
     assert FakeRTC.rooms[0].disconnected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready_after", [90.0, 96.0])
+async def test_cold_agent_subscribes_then_becomes_ready_within_one_budget(
+    fake_livekit: None, monkeypatch: pytest.MonkeyPatch, ready_after: float
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(client_rtc, "time", SimpleNamespace(monotonic=loop.time))
+    monkeypatch.setattr(FakeParticipant, "attributes", {"lk.agent.state": "thinking"})
+    FakeRTC.subscribe_on_publish = True
+    source: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(maxsize=1)
+    source.put_nowait(np.array([1, 2], dtype=np.int16))
+    states: list[str] = []
+    subscribed = asyncio.Event()
+    release = asyncio.Event()
+
+    async def subscription(self: FakePublication) -> None:
+        subscribed.set()
+        await release.wait()
+
+    monkeypatch.setattr(FakePublication, "wait_for_subscription", subscription)
+    task = asyncio.create_task(client_rtc.converse("wss://example.test", "opaque", source, _noop, states.append))
+    await subscribed.wait()
+    elapsed = 23.0
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not task.done() and not source.empty() and not states
+    release.set()
+    room = FakeRTC.rooms[0]
+    participant = room.remote_participants["agent"]
+    await asyncio.sleep(0.001)
+    elapsed = ready_after
+    await asyncio.sleep(0.001)
+    if ready_after == 96.0:
+        with pytest.raises(TimeoutError, match="did not become ready"):
+            await asyncio.wait_for(task, 1)
+        assert not source.empty() and not states and room.disconnected
+        return
+    assert not task.done() and not source.empty() and not states
+    participant.attributes.update({"lumivox.ready": "1", "lk.agent.state": "listening"})
+    room.handlers["participant_attributes_changed"](participant.attributes, participant)
+    with pytest.raises(ConnectionError, match="audio stream ended"):
+        await task
+    assert source.empty() and states == ["listening"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_native_start_keeps_loop_live_and_releases_source(
+    fake_livekit: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    started: asyncio.Future[FakeAudioSource] = loop.create_future()
+    release = threading.Event()
+
+    def create(name: str, source: FakeAudioSource) -> object:
+        loop.call_soon_threadsafe(started.set_result, source)
+        assert release.wait(2), "capture loop blocked by native startup"
+        return object()
+
+    monkeypatch.setattr(FakeRTC.LocalAudioTrack, "create_audio_track", create)
+    source_queue: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(1)
+    task = asyncio.create_task(client_rtc.converse("wss://example.test", "opaque", source_queue, _noop, _noop_state))
+    try:
+        source = await asyncio.wait_for(started, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not source.closed.is_set() and source.loop is loop
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert source.closed.is_set() and not FakeRTC.rooms
+
+
+@pytest.mark.asyncio
+async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: None) -> None:
+    source: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(1)
+    admitted = asyncio.Event()
+    events: list[bool] = []
+    task = asyncio.create_task(
+        client_rtc.converse(
+            "wss://example.test", "opaque", source, _noop, _noop_state, admitted=admitted.set, user_speech=events.append
+        )
+    )
+    try:
+        await asyncio.wait_for(admitted.wait(), 1)
+        room = FakeRTC.rooms[0]
+        agent = room.remote_participants["agent"]
+        other = FakeParticipant()
+        other.identity = "a-new-agent"
+        room.handlers["participant_connected"](other)
+        packet = SimpleNamespace(participant=agent, data=b"start", topic="lumivox.user_speech", kind=1)
+        send = room.handlers["data_received"]
+        for change in (
+            dict(participant=None),
+            dict(participant=other),
+            dict(participant=FakeParticipant()),
+            dict(kind=0),
+            dict(data=b"start!"),
+            dict(topic="other"),
+        ):
+            send(SimpleNamespace(**(vars(packet) | change)))
+        send(packet)
+        packet.data = b"end"
+        send(packet)
+        room.handlers["participant_attributes_changed"]({"lumivox.ready": "0"}, agent)
+        send(packet)
+        assert events == [True, False]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
