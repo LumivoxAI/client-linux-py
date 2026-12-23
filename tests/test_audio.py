@@ -1,10 +1,73 @@
 import queue
+import asyncio
+import threading
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from lumivox_devicelab import AudioDevice, CapturedChunk, DeviceSnapshot
+from lumivox_devicelab import AudioDevice, CapturedChunk, DeviceSnapshot, PlaybackSubmissionError
 
-from lumivox_client_linux.audio import PCM, CaptureError, choose, _Handler
+from lumivox_client_linux.audio import PCM, Audio, CaptureError, choose, _Handler
+from lumivox_client_linux.config import Settings
+
+
+@pytest.mark.asyncio
+async def test_lost_aec_without_another_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = Mock()
+    route.status.ready = True
+    monkeypatch.setattr("lumivox_client_linux.audio.EchoCancelMicrophone", Mock(return_value=route))
+    monkeypatch.setattr("lumivox_client_linux.audio.MicrophoneCapturePipeline", Mock())
+    monkeypatch.setattr("lumivox_client_linux.audio.SpeakerPlaybackPipeline", Mock())
+    audio = Audio(Mock(), Settings(microphone="mic", speaker="sink", aec=True))
+    await audio.start()
+    try:
+        pending = asyncio.create_task(audio.read())
+        await asyncio.sleep(0)
+        route.status.ready = False
+        with pytest.raises(CaptureError, match="AEC route lost"):
+            await asyncio.wait_for(pending, 2)
+    finally:
+        await audio.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+async def test_interrupt_blocked_submit_never_replays_old_audio(monkeypatch: pytest.MonkeyPatch, partial: bool) -> None:
+    entered = threading.Event()
+    stopped = threading.Event()
+    first, second = Mock(), Mock()
+    submitted: list[bytes] = []
+
+    def block(pcm: PCM) -> None:
+        submitted.append(pcm.tobytes())
+        entered.set()
+        assert stopped.wait(3), "immediate stop did not release submit"
+        if partial:
+            raise PlaybackSubmissionError("interrupted", accepted_frames=1)
+
+    def stop(*, immediate: bool) -> None:
+        assert immediate
+        stopped.set()
+
+    first.submit.side_effect = block
+    first.stop.side_effect = stop
+    second.submit.side_effect = lambda pcm: submitted.append(pcm.tobytes())
+    monkeypatch.setattr("lumivox_client_linux.audio.SpeakerPlaybackPipeline", Mock(side_effect=[first, second]))
+    audio = Audio(Mock(), Settings(speaker="sink"))
+    await audio.start()
+    old = np.array([10, 20], dtype="<i2")
+    new = np.array([30, 40], dtype="<i2")
+    try:
+        pending = asyncio.create_task(audio.play(old))
+        assert await asyncio.to_thread(entered.wait, 2)
+        await asyncio.wait_for(audio.silence(), 2)
+        assert not await asyncio.wait_for(pending, 2)
+        assert not audio.playing()
+        assert await audio.play(new)
+        assert submitted == [old.tobytes(), new.tobytes()]
+    finally:
+        stopped.set()
+        await audio.close()
 
 
 def test_capture_overflow_discards_queued_audio_and_fails_closed() -> None:

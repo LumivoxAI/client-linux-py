@@ -42,6 +42,15 @@ async def run(microphone: str, speaker: str) -> None:
         await audio.silence()
         assert not audio.playing(), "silence() did not flush local playback"
         print("Immediate silence flush succeeded")
+        # A long submit must still be backpressured when interrupted.
+        blocked = asyncio.create_task(audio.play(tone(330.0, 5.0)))
+        await asyncio.sleep(0.2)
+        assert not blocked.done(), "playback did not apply backpressure"
+        await asyncio.wait_for(audio.silence(), 3)
+        assert not await asyncio.wait_for(blocked, 2), "cancelled submission counted as playback"
+        assert not audio.playing()
+        assert await audio.play(tone(880.0, 0.1)), "new playback failed after cancellation"
+        print("Interrupted long submission and restarted playback")
     finally:
         await audio.close()
     print("Audio and AEC stopped cleanly")

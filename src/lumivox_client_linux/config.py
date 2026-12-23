@@ -106,7 +106,7 @@ class Config:
                 data[key] = saved[key]
         device = identifier(data["device_id"]) if "device_id" in data else str(uuid4())
         name = data.get("name", socket.gethostname())
-        follow = data.get("follow_up", 5.0)
+        follow = data.get("follow_up", 30.0)
         revision = data.get("revision", 0)
         if not isinstance(name, str) or not name or type(follow) not in (int, float) or not 0 < follow <= 300:
             raise ValueError("Invalid name or follow_up")

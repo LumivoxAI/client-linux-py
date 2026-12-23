@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import sys
 import time
 import queue
 import asyncio
 import threading
 from typing import TypeAlias
 from dataclasses import replace
+from importlib.metadata import version
 
 import numpy as np
 import numpy.typing as npt
@@ -25,6 +27,11 @@ from lumivox_devicelab import (
 from lumivox_core.logger import Logger
 
 from .config import Settings
+
+# Editable sources can advance to native code while the environment still has old metadata.
+_device_version = tuple(map(int, version("lumivox-devicelab").split(".")[:2]))
+if _device_version < (0, 2) or "lumivox_devicelab._native" not in sys.modules:
+    raise ImportError("Native Devicelab 0.2.0+ required; use just wheel-install or rebuild Devicelab")
 
 PCM: TypeAlias = npt.NDArray[np.int16]
 _AUDIO_FORMAT = AudioFormat(sample_rate=16_000, channels=1)
@@ -159,14 +166,16 @@ class Audio:
                 raise RuntimeError("Audio is closed")
             try:
                 item = await asyncio.to_thread(self._handler.chunks.get, True, 0.2)
-                break
             except queue.Empty:
-                continue
-        if isinstance(item, CaptureError):
-            raise item
+                # Losing the AEC route can also stop delivery entirely.
+                item = None
+            if isinstance(item, CaptureError):
+                raise item
+            if self._aec is not None and not self._aec.status.ready:
+                raise CaptureError("AEC route lost")
+            if item is not None:
+                break
         samples, discontinuity = item
-        if self._aec is not None and not self._aec.status.ready:
-            raise CaptureError("AEC route lost")
         self.discontinuity = discontinuity
         if samples.dtype != np.dtype("<i2") or samples.ndim != 1 or not samples.flags.writeable:
             raise CaptureError("Devicelab returned PCM outside the mono S16LE contract")
@@ -174,7 +183,7 @@ class Audio:
             raise CaptureError("Devicelab returned empty PCM")
         return samples
 
-    async def play(self, pcm: PCM) -> None:
+    async def play(self, pcm: PCM) -> bool:
         if not self._started or self._closed:
             raise RuntimeError("Audio is not running")
         if not isinstance(pcm, np.ndarray) or pcm.dtype != np.dtype("<i2") or pcm.ndim != 1 or pcm.size == 0:
@@ -183,7 +192,7 @@ class Audio:
             speaker = self._speaker
             if speaker is None:
                 if not self._settings.speaker:
-                    return
+                    return False
                 speaker = self._new_speaker()
                 await asyncio.to_thread(speaker.start)
                 self._speaker = speaker
@@ -192,8 +201,15 @@ class Audio:
         except PipelineError:
             if self._speaker is speaker:
                 raise
-        if self._speaker is speaker:
-            self._play_until = max(time.monotonic(), self._play_until) + pcm.size / 16_000
+            return False
+        if self._speaker is not speaker:
+            return False
+        self._play_until = max(time.monotonic(), self._play_until) + pcm.size / 16_000
+        return True
+
+    def playback_seconds(self) -> float:
+        """Estimate audio duration currently queued for playback."""
+        return max(0.0, self._play_until - time.monotonic()) if self._speaker is not None else 0.0
 
     async def volume(self, settings: Settings) -> None:
         async with self._lock:

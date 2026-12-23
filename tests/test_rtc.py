@@ -25,6 +25,7 @@ class FakeParticipant:
 class FakeRoom:
     def __init__(self) -> None:
         self.handlers: dict[str, Any] = {}
+        self.name = "lumivox-123e4567-e89b-42d3-a456-426614174000"
         self.remote_participants = {"agent": FakeParticipant()}
         self.local_participant = self
         self.disconnected = False
@@ -53,7 +54,9 @@ class FakePublication:
 
 
 class FakeAudioSource:
-    def __init__(self, sample_rate: int, num_channels: int, *, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self, sample_rate: int, num_channels: int, *, queue_size_ms: int, loop: asyncio.AbstractEventLoop
+    ) -> None:
         self.frames: list[Any] = []
         self.loop = loop
         self.closed = threading.Event()
@@ -225,9 +228,17 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
     source: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(1)
     admitted = asyncio.Event()
     events: list[bool] = []
+    room_names: list[str] = []
     task = asyncio.create_task(
         client_rtc.converse(
-            "wss://example.test", "opaque", source, _noop, _noop_state, admitted=admitted.set, user_speech=events.append
+            "wss://example.test",
+            "opaque",
+            source,
+            _noop,
+            _noop_state,
+            admitted=admitted.set,
+            user_speech=events.append,
+            room_name=room_names.append,
         )
     )
     try:
@@ -254,6 +265,7 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
         room.handlers["participant_attributes_changed"]({"lumivox.ready": "0"}, agent)
         send(packet)
         assert events == [True, False]
+        assert room_names == ["lumivox-123e4567-e89b-42d3-a456-426614174000"]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

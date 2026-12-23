@@ -1,6 +1,7 @@
 """Explicit device opt-in; identity and help never touch audio."""
 
 import os
+import sys
 import json
 import fcntl
 import signal
@@ -8,26 +9,13 @@ import asyncio
 import argparse
 from pathlib import Path
 
-from lumivox_core.logger import LoggingConfig, get_logger, shutdown_logging, configure_logging
+from lumivox_core.logger import LogMode, LoggingConfig, get_logger, shutdown_logging, configure_logging
 
 from .config import Config
 from .transport import PairingError, reset
 
 
 async def run(config: Config, token: str, manual: bool) -> None:
-    from importlib import import_module
-
-    try:
-        gi = import_module("gi")
-        gi.require_version("Gst", "1.0")
-        gst = import_module("gi.repository.Gst")
-        gst.init(None)
-    except (ImportError, ValueError) as exc:
-        raise ImportError("GStreamer bindings unavailable") from exc
-    if gst.version() < (1, 24) or any(
-        gst.ElementFactory.find(name) is None for name in ("pipewiresrc", "pipewiresink", "appsrc", "appsink")
-    ):
-        raise ImportError("GStreamer 1.24+ and PipeWire plugins required")
     from .connection import connect
 
     commands: asyncio.Queue[str] = asyncio.Queue(1)
@@ -64,7 +52,8 @@ def main() -> None:
     start = sub.add_parser("run", help="open configured devices; USR1 activates, USR2 stops")
     start.add_argument("--activate", action="store_true", help="one manual activation on initial connection")
     args = parser.parse_args()
-    configure_logging(LoggingConfig(application="lumivox-client"))
+    mode = LogMode.DEV if args.action == "run" and sys.stdout.isatty() else LogMode.PROD
+    configure_logging(LoggingConfig(application="lumivox-client", mode=mode))
     try:
         if args.action == "devices":
             from .audio import devices
@@ -99,8 +88,8 @@ def main() -> None:
         pass
     except PairingError as exc:
         parser.error(str(exc))
-    except ImportError:
-        parser.error("check just postclone, system PyGObject, gst-python and GStreamer 1.24+ with PipeWire plugins")
+    except ImportError as exc:
+        parser.error(f"check native Devicelab 0.2.0+, runtime libraries and client dependencies ({type(exc).__name__})")
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         parser.error(f"check client TOML, [wake] classifier path/SHA-256 and model cache ({type(exc).__name__})")
     finally:

@@ -7,13 +7,13 @@ paths := "src/lumivox_client_linux tests tools"
 default:
     @just --list
 
-# Expose the distribution's PyGObject and GStreamer bindings.
-postclone:
-    uv venv --allow-existing --python /usr/bin/python3 --system-site-packages "$UV_PROJECT_ENVIRONMENT"
-    just sync
+# Build the native development environment. For a binary installation use wheel-install.
+postclone: sync
 
 sync:
-    uv sync --locked --package lumivox-client-linux {{ort}}
+    /usr/bin/python3 -I tools/check_dev.py {{quote(workspace)}}/uv.lock
+    uv sync --locked --python /usr/bin/python3 --package lumivox-client-linux {{ort}}
+    just smoke
 
 lock:
     uv lock
@@ -41,7 +41,7 @@ test *args:
 
 # Check package imports without opening audio devices or contacting a server.
 smoke:
-    uv run --no-sync python -c 'import lumivox_client_linux, lumivox_core.logger, lumivox_devicelab, lumivox_wakelab; print(lumivox_client_linux.__file__)'
+    uv run --no-sync python -c 'import sys, lumivox_client_linux.audio, lumivox_core.logger, lumivox_wakelab; print(lumivox_client_linux.__file__, sys.modules["lumivox_devicelab._native"].__file__)'
 
 build:
     uv build --package lumivox-client-linux --out-dir dist --no-sources
@@ -49,17 +49,23 @@ build:
 client *args:
     uv run --no-sync lumivox-client {{args}}
 
-# Bootstrap this checkout, then run one client for the selected installation.
-start:
-    #!/usr/bin/env bash
-    set -eu
-    if [[ ! -x .venv/bin/python ]]; then just postclone; else just sync; fi
-    exec .venv/bin/lumivox-client run
+# Run the development client. Installed wheels launch directly, without sync.
+start: sync
+    .venv/bin/lumivox-client run
 
-audio-smoke:
-    tools/isolated.sh .venv/bin/python tools/audio_smoke.py --microphone lumivox.isolated.mic --speaker lumivox.isolated.speaker
+audio-smoke venv=".venv":
+    tools/isolated.sh {{quote(venv)}}/bin/python tools/audio_smoke.py --microphone lumivox.isolated.mic --speaker lumivox.isolated.speaker
 
-rtc-smoke:
-    tools/isolated.sh ../.venv/bin/python tools/rtc_smoke.py
+rtc-smoke venv=".venv" extension="":
+    tools/isolated.sh ../.venv/bin/python tools/rtc_smoke.py --client {{quote(venv)}}/bin/lumivox-client --extension {{quote(extension)}}
+
+rtc-latency-smoke venv=".venv" extension="":
+    tools/isolated.sh ../.venv/bin/python tools/rtc_smoke.py --client {{quote(venv)}}/bin/lumivox-client --extension {{quote(extension)}} --latency
+
+wheel-install wheel sha256 venv:
+    /usr/bin/python3 -I tools/wheel_smoke.py {{quote(wheel)}} {{quote(sha256)}} --install {{quote(venv)}}
+
+wheel-smoke wheel sha256:
+    /usr/bin/python3 -I tools/wheel_smoke.py {{quote(wheel)}} {{quote(sha256)}}
 
 precommit: lock_check fmt_check lint typecheck test smoke

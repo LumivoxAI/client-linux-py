@@ -5,6 +5,7 @@ import signal
 import socket
 import asyncio
 import secrets
+import argparse
 import subprocess
 from uuid import uuid4
 from pathlib import Path
@@ -41,12 +42,72 @@ async def wait_for_mic() -> None:
             await asyncio.sleep(0.05)
 
 
+async def latency(
+    stack: AsyncExitStack, room: rtc.Room, stream: rtc.AudioStream, feed: asyncio.subprocess.Process
+) -> None:
+    monitor = await asyncio.create_subprocess_exec(
+        "pw-cat",
+        "-r",
+        "--raw",
+        "--target",
+        "lumivox.isolated.mic",
+        "--channels",
+        "1",
+        "--rate",
+        "16000",
+        "-",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stack.push_async_callback(terminate, monitor)
+    tones = (500, 700, 1100)
+    clock = asyncio.get_running_loop().time
+    ready = False
+
+    async def markers(remote: bool) -> list[float]:
+        times: list[float] = []
+        assert monitor.stdout is not None
+        for tone in tones:
+            while True:
+                if remote:
+                    event = await anext(stream)
+                    wave = np.frombuffer(event.frame.data, dtype="<i2")
+                    if not ready:
+                        # WebRTC comfort noise is not necessarily digital zero.
+                        assert np.min(wave) > -100 and np.max(wave) < 100, "audio before agent readiness"
+                else:
+                    wave = np.frombuffer(await monitor.stdout.readexactly(320), dtype="<i2")
+                if np.max(wave) > 1000 and np.argmax(abs(np.fft.rfft(wave))) * 16000 == tone * wave.size:
+                    times.append(clock())
+                    break
+        return times
+
+    signal = np.zeros(7 * 48000, dtype="<i2")
+    for hz, start, duration in zip(tones, (200, 4700, 6200), (1500, 400, 400), strict=True):
+        signal[start * 48 : (start + duration) * 48] = 8000 * np.sin(np.arange(duration * 48) * 2 * np.pi * hz / 48000)
+    async with asyncio.TaskGroup() as group:
+        local = group.create_task(markers(False))
+        remote = group.create_task(markers(True))
+        group.create_task(feed.communicate(signal.tobytes()))
+        await asyncio.sleep(1.15)
+        ready = True
+        await room.local_participant.set_attributes({"lumivox.ready": "1", "lk.agent.state": "listening"})
+    delays = [round(1000 * (b - a)) for a, b in zip(local.result(), remote.result(), strict=True)]
+    print(f"Private mic → RTC receiver (ms), admission held 1150 ms: {delays}", flush=True)
+    assert delays[0] > 750 and all(-50 <= delay < 350 for delay in delays[1:]), delays
+
+
 async def main() -> None:
     if os.environ.get("LUMIVOX_ISOLATED_PIPEWIRE") != "1":
         raise RuntimeError("Run just rtc-smoke inside the isolated launcher")
     # A full 64-chunk queue at this quantum covers only ~170 ms of native RTC startup.
     subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "128"], check=True)
     os.environ["LIVEKIT_URL"] = URL
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--client", default=".venv/bin/lumivox-client")
+    parser.add_argument("--extension")
+    parser.add_argument("--latency", action="store_true")
+    args = parser.parse_args()
+    measure = args.latency
     device = str(uuid4())
     secret = secrets.token_hex(32)
     root = Path.home()
@@ -69,7 +130,7 @@ async def main() -> None:
         config.write_text(f'''name="isolated"
 device_id="{device}"
 url="ws://127.0.0.1:{hub.port}"
-follow_up=2.0
+follow_up={10.0 if measure else 2.0}
 [settings]
 microphone="lumivox.isolated.mic"
 speaker="lumivox.isolated.speaker"
@@ -81,7 +142,7 @@ speaker="lumivox.isolated.speaker"
         keys = ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
         proxies = dict.fromkeys(keys, proxy)
         client = await asyncio.create_subprocess_exec(
-            ".venv/bin/lumivox-client",
+            args.client,
             "--config",
             str(config),
             "run",
@@ -132,6 +193,13 @@ speaker="lumivox.isolated.speaker"
         await room.local_participant.publish_track(rtc.LocalAudioTrack.create_audio_track("reply", source))
         stream = await asyncio.wait_for(incoming, 5)
         stack.push_async_callback(stream.aclose)
+        if args.extension:
+            maps = Path(f"/proc/{client.pid}/maps").read_text()
+            if not any(line.endswith(f" {args.extension}") for line in maps.splitlines()):
+                raise RuntimeError(f"Client did not load {args.extension}")
+            if any(name in maps for name in ("/libgst", "/_gi.", "/libgirepository")):
+                raise RuntimeError("Unexpected GStreamer or GI runtime in client")
+            print(f"RTC client loaded {args.extension} without GStreamer/GI", flush=True)
         ports = subprocess.check_output(["pw-link", "-i"], text=True).splitlines()
         mic = next(p for p in ports if p.startswith("lumivox.isolated.mic:"))
         subprocess.run(["pw-link", "lumivox.isolated.feed:monitor_MONO", mic], check=True)
@@ -149,6 +217,9 @@ speaker="lumivox.isolated.speaker"
             stdin=asyncio.subprocess.PIPE,
         )
         stack.push_async_callback(terminate, feed)
+        if measure:
+            await latency(stack, room, stream, feed)
+            return
         injection = asyncio.create_task(
             feed.communicate((8000 * np.sin(np.arange(48000) * 2 * np.pi * 500 / 48000)).astype("<i2").tobytes())
         )

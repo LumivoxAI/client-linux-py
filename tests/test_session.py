@@ -12,6 +12,7 @@ from lumivox_devicelab import AudioDevice, DeviceSnapshot
 from lumivox_core.logger import Logger
 
 from lumivox_client_linux import client
+from lumivox_client_linux.wake import Wake
 from lumivox_client_linux.audio import Audio
 from lumivox_client_linux.client import Session
 from lumivox_client_linux.config import Config
@@ -23,6 +24,179 @@ class _WebSocket:
 
     async def send_json(self, message: dict[str, Any]) -> None:
         self.messages.append(message)
+
+
+@pytest.mark.asyncio
+async def test_manual_quiet_word_survives_backlogged_silence(tmp_path: Path) -> None:
+    config = Config.load(tmp_path / "test.toml")
+    session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, _WebSocket()), None)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    session.request = "manual"
+    word = np.full(320, 4000, dtype=np.int16)
+    quiet_word = np.full(3200, 100, dtype=np.int16)
+    await session.capture(word)
+    await session.capture(word)
+    assert await session.source.get() is word
+    await session.capture(np.zeros(32000, dtype=np.int16))
+    await session.capture(quiet_word)
+    await session.capture(np.zeros(32000, dtype=np.int16))
+    parts = []
+    while not session.source.empty():
+        parts.append(await session.source.get())
+    assert any(part is quiet_word for part in parts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [0, 100])
+async def test_latched_wake_keeps_delayed_short_answer_but_trims_steady_noise(tmp_path: Path, background: int) -> None:
+    config = Config.load(tmp_path / "test.toml")
+    wake = Mock(spec=Wake)
+    session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, _WebSocket()), wake)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    word = np.full(320, 4000, dtype=np.int16)
+    quiet = np.full(512, background, dtype=np.int16)
+    answer = np.full(3200, 4 * background + 80, dtype=np.int16)
+    wake.process.return_value = [(word, True, True), (word, True, True)]
+    await session.capture(np.concatenate([word, word]))
+    assert await session.source.get() is word
+    gap = [(quiet, False, True)] * 100
+    wake.process.return_value = [*gap, (answer, False, True), *gap]
+    await session.capture(np.concatenate([part for part, _, _ in wake.process.return_value]))
+    parts = []
+    while not session.source.empty():
+        parts.append(await session.source.get())
+    assert parts[0] is word
+    assert sum(part is answer for part in parts) == 1
+    assert sum(part.size for part in parts) < 4 * 16000
+
+
+@pytest.mark.asyncio
+async def test_live_wake_forwards_undecided_once_and_still_interrupts(tmp_path: Path) -> None:
+    wake = Mock(spec=Wake)
+    ws = _WebSocket()
+    config = Config.load(tmp_path / "test.toml")
+    session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, ws), wake)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    signal = np.arange(8000, dtype=np.int16)
+    wake.process.return_value = []
+    await session.capture(signal[:500])
+    assert not session.request and session.source.empty()
+    wake.process.return_value = [(signal[:200], False, False), (signal[200:700], False, True)]
+    await session.capture(signal[500:1000])
+    assert ws.messages[0]["mode"] == "wake" and not session.source.live
+    np.testing.assert_array_equal(await session.source.get(), signal[200:700])
+    session.media = asyncio.create_task(asyncio.sleep(60))
+    session.state("speaking")
+    try:
+        wake.process.return_value = []
+        await session.capture(signal[1000:2600])
+        raw = [await session.source.get() for _ in range(session.source.qsize())]
+        np.testing.assert_array_equal(np.concatenate(raw), signal[700:2600])
+        interrupted_before_vad = session.interrupted
+        wake.process.return_value = [(signal[700:1200], False, True), (signal[1200:2800], True, True)]
+        await session.capture(signal[2600:3000])
+        assert not interrupted_before_vad and session.interrupted
+        np.testing.assert_array_equal(await session.source.get(), signal[2600:3000])
+        assert session.source.empty()
+        # A stalled sender forces classified catch-up. One output spans both paths.
+        wake.process.return_value = []
+        await session.capture(signal[3000:4000])
+        await session.capture(signal[4000:5500])
+        assert session.source.samples == 2500
+        await session.capture(signal[5500:7000])
+        assert session.source.samples == 2500
+        wake.process.return_value = [(signal[2800:7800], True, True)]
+        await session.capture(signal[7000:8000])
+        queued = [await session.source.get() for _ in range(session.source.qsize())]
+        np.testing.assert_array_equal(np.concatenate(queued), signal[3000:7800])
+        session.audio.discontinuity = True
+        wake.process.return_value = []
+        await session.capture(signal[:300])
+        np.testing.assert_array_equal(await session.source.get(), signal[:300])
+        assert session.source.empty()
+    finally:
+        await session.end("local_stop")
+    session.audio.discontinuity = False
+    await session.capture(signal[300:600])
+    assert not session.request and session.source.empty()
+    await session.activate("manual")
+    session.source.live = True
+    wake.process.return_value = [(signal[300:900], True, False)]
+    await session.capture(signal[600:900])
+    np.testing.assert_array_equal(await session.source.get(), signal[600:900])
+    assert session.source.empty()
+
+
+@pytest.mark.asyncio
+async def test_wake_stall_recovers_on_silence_without_dropping_pending_quiet_word(tmp_path: Path) -> None:
+    wake = Mock(spec=Wake)
+    config = Config.load(tmp_path / "test.toml")
+    session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, _WebSocket()), wake)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    word = np.full(2400, 4000, dtype=np.int16)
+    wake.process.return_value = [(word, True, True)]
+    await session.capture(word)
+    assert await session.source.get() is word
+    await session.capture(word)  # 150 ms of raw audio waiting for the sender.
+    gap = np.zeros(32000, dtype=np.int16)
+    onset = np.full(640, 90, dtype=np.int16)
+    wake.process.return_value = [(gap, False, True)]
+    await session.capture(np.concatenate([gap, onset]))
+    assert await session.source.get() is word
+    np.testing.assert_array_equal(await session.source.get(), gap[:19200])
+    wake.process.return_value = []
+    await session.capture(word[:160])
+    queued = [await session.source.get() for _ in range(session.source.qsize())]
+    np.testing.assert_array_equal(np.concatenate(queued), np.concatenate([onset, word[:160]]))
+
+
+@pytest.mark.asyncio
+async def test_wake_cutover_rejects_oversized_undecided_audio(tmp_path: Path) -> None:
+    wake = Mock(spec=Wake)
+    ws = _WebSocket()
+    config = Config.load(tmp_path / "test.toml")
+    log = Mock(spec=Logger)
+    session = Session(config, log, cast(aiohttp.ClientWebSocketResponse, ws), wake)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    signal = np.ones(321, dtype=np.int16)
+    wake.process.return_value = [(signal[:320], True, True)]
+    await session.capture(signal)
+    await session.source.get()
+    await session.capture(np.ones(session.source.LIMIT, dtype=np.int16))
+    assert not session.request and session.source.empty()
+    log.info.assert_called_with("conversation_ended", reason="uplink_overflow", error="")
+
+
+@pytest.mark.asyncio
+async def test_reply_timing_removes_wake_lookahead_and_requires_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now))
+    log = Mock(spec=Logger)
+    config = Config.load(tmp_path / "test.toml")
+    wake = Mock(spec=Wake)
+    session = Session(config, log, cast(aiohttp.ClientWebSocketResponse, _WebSocket()), wake)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    speech = np.full(3200, 4000, dtype=np.int16)
+    quiet = np.zeros(4800, dtype=np.int16)
+    wake.process.return_value = [(speech, True, True), (quiet[:1600], False, True)]
+    await session.capture(np.concatenate([speech, quiet]))
+    await session.source.get()
+    session.audio._started = True
+    now = 100.2
+    await session.play(quiet[:160])
+    await session.play(speech[:160])  # No playback route yet.
+    log.info.assert_not_called()
+    session.audio._speaker = Mock()
+    now = 101.0
+    await session.play(speech[:160])
+    await session.play(speech[160:320])
+    log.info.assert_called_once()
+    assert log.info.call_args.args == ("turn_latency",)
+    assert log.info.call_args.kwargs["local_speech_end_to_accept_ms"] == 1300
+    assert log.info.call_args.kwargs["mic_queue_ms"] == 300
+    assert log.info.call_args.kwargs["mic_queue_at_speech_end_ms"] == 500
 
 
 def _snapshot(name: str) -> DeviceSnapshot:

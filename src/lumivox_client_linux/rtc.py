@@ -28,6 +28,7 @@ async def converse(
     admission_deadline: float | None = None,
     admitted: Callable[[], None] | None = None,
     user_speech: Callable[[bool], None] | None = None,
+    room_name: Callable[[str], None] | None = None,
 ) -> None:
     """Publish bounded mono 16 kHz microphone PCM and play audio from the agent.
 
@@ -46,7 +47,8 @@ async def converse(
 
     def create_microphone() -> tuple[rtc.AudioSource, rtc.LocalAudioTrack]:
         # Native WebRTC initialization can outlast the capture queue. Keep SDK timers on our loop.
-        source = rtc.AudioSource(16_000, 1, loop=loop)
+        # Keep backlog in Uplink, where silence is still distinguishable from speech.
+        source = rtc.AudioSource(16_000, 1, queue_size_ms=20, loop=loop)
         return source, rtc.LocalAudioTrack.create_audio_track("microphone", source)
 
     creating = asyncio.create_task(asyncio.to_thread(create_microphone))
@@ -160,6 +162,8 @@ async def converse(
     stop_waiter: asyncio.Task[bool] | None = None
     try:
         await asyncio.wait_for(room.connect(url, token), timeout=_SIGNALING_TIMEOUT_SECONDS)
+        if room_name is not None:
+            room_name(room.name)
         # Publish updates the SDK's SID map after native acknowledgement. Cancelling
         # that await can orphan a local_track_published event during immediate stop.
         publishing = asyncio.create_task(

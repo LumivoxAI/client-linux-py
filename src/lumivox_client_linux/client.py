@@ -17,7 +17,8 @@ from .wake import Wake
 from .audio import Audio, CaptureError, choose, describe, snapshots
 from .bridge import rtc_endpoint
 from .config import Config, Settings, endpoint
-from .uplink import Uplink
+from .uplink import Uplink, WakeBuffer
+from .latency import TurnLatency
 
 type PCM = NDArray[np.int16]
 
@@ -46,7 +47,9 @@ class Session:
         self.error = ""
         self.request = ""
         self.media: asyncio.Task[None] | None = None
-        self.source = Uplink()
+        self.source = Uplink(wake=self.wake is not None)
+        self._wake_buffer = WakeBuffer()
+        self._latency = TurnLatency(logger)
         self.deadline = 0.0
         self._user_speaking = False
         self._hold_until = 0.0
@@ -55,6 +58,7 @@ class Session:
         self.last_sound = 0.0
         self.speaking = False
         self.level = 0.0
+        self._background = 0.0
         self.inputs: list[dict[str, str]] = []
         self.outputs: list[dict[str, str]] = []
 
@@ -65,6 +69,8 @@ class Session:
     async def activate(self, mode: str) -> None:
         if self.request or self.config.settings.muted or not all(self.actual.values()):
             return
+        if mode == "manual":
+            self._wake_buffer.discard_idle()
         self.request = str(uuid4())
         self.deadline = time.monotonic() + 5
         await self.send("activate", id=self.request, mode=mode, level=self.level)
@@ -85,9 +91,12 @@ class Session:
             self.media = None
         if previous:
             self.log.info("conversation_ended", reason=reason, error=failure)
-        self.source = Uplink()
+        self.source = Uplink(wake=self.wake is not None)
+        self._wake_buffer = WakeBuffer()
+        self._latency = TurnLatency(self.log)
         self.agent = ""
         self.level = self.last_sound = 0.0
+        self._background = 0.0
         self.interrupted = self.speaking = False
         if self.wake:
             await asyncio.to_thread(self.wake.reset)
@@ -122,38 +131,67 @@ class Session:
             if value != "speaking":
                 self.interrupted = False
 
+    def _mic_queue(self) -> int:
+        return self.source.samples + self.source.silence + self._wake_buffer.waiting
+
     async def play(self, pcm: PCM) -> None:
         if not self.request or self.interrupted:
             return
-        if rms(pcm) > 0.001:
+        audible = rms(pcm) > 0.001
+        if audible:
             self.last_sound = time.monotonic()
             if self._hold_until and not self._user_speaking:
                 self._hold_until = 0.0
                 self.deadline = self.last_sound + self.config.follow_up
         if time.monotonic() - self.last_sound < 0.15:
-            await self.audio.play(pcm)
+            generation = self._latency.generation
+            accepted = await self.audio.play(pcm)
+            if not audible or not accepted or self.interrupted or not self.request:
+                return
+            if generation == self._latency.generation:
+                self._latency.accepted(time.monotonic(), self._mic_queue(), self.audio.playback_seconds())
 
     async def capture(self, pcm: PCM) -> None:
         if self.config.settings.muted or not self.actual["speaker"]:
             return
-        if self.audio.discontinuity and self.wake:
-            await asyncio.to_thread(self.wake.reset)
+        captured = time.monotonic()
+        if self.audio.discontinuity:
+            self._latency.discontinue()
+            if self.wake:
+                await asyncio.to_thread(self.wake.reset)
+                self._wake_buffer = WakeBuffer()
+                self._background = 0.0
         # Estimate post-AEC level over recent capture, not the first delayed pre-roll block.
         level = rms(pcm)
         self.level = max(level, self.level * 0.5 ** (len(pcm) / 16000))
         if self.wake:
+            if not self._wake_buffer.capture(self.source, pcm):
+                await self.end("uplink_overflow")
+                return
             chunks = await asyncio.to_thread(self.wake.process, pcm)
         else:
             chunks = [(pcm, level > 0.02, False)]
         for chunk, speech, activated in chunks:
+            unsent = self._wake_buffer.classified(chunk) if self.wake else chunk
             if not self.request:
                 # WakeLab marks its exact policy pre-roll as activated. Earlier idle PCM stays local.
                 if not activated:
                     continue
                 await self.activate("wake")
-            if not self.source.offer(chunk, speech or (activated and not self.source.samples)):
+            # Activation stays latched through silence. Preserve its first block, not every empty-queue refill.
+            protect = speech or (activated and not self.source.live and not self.source.samples)
+            if not protect:
+                # WakeLab may release a short answer as non-speech after the input has gone quiet.
+                # Track only non-speech; a sustained step takes 0.5 s to reach half its level.
+                energy = rms(chunk) if self.wake else level
+                protect = energy > max(0.001, 2 * self._background)
+                if self.wake:
+                    weight = 0.5 ** (chunk.size / 8000)
+                    self._background = weight * self._background + (1 - weight) * energy
+            if unsent is not None and not self.source.offer(unsent, protect):
                 await self.end("uplink_overflow")
                 return
+            self._latency.local(speech, captured - self._wake_buffer.undecided / 16000, self._mic_queue())
             if self.media is None:
                 continue
             now = time.monotonic()
@@ -265,6 +303,7 @@ class Session:
 
                 def user_speech(speaking: bool) -> None:
                     if self.request == request:
+                        self._latency.remote(speaking)
                         self._user_speech(speaking)
 
                 async def run_media() -> None:
@@ -277,6 +316,7 @@ class Session:
                             self.state,
                             admission_deadline=self.deadline,
                             admitted=admitted,
+                            room_name=self._latency.room,
                             user_speech=user_speech,
                         )
 
