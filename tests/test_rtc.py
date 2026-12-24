@@ -230,6 +230,7 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
     events: list[tuple[bool, int]] = []
     replies: list[tuple[str, int, int, int]] = []
     room_names: list[str] = []
+    connections: list[float] = []
     states: list[str] = []
     task = asyncio.create_task(
         client_rtc.converse(
@@ -239,6 +240,7 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
             _noop,
             states.append,
             admitted=admitted.set,
+            connected=connections.append,
             user_speech=lambda active, sequence: events.append((active, sequence)),
             reply=lambda *event: replies.append(event),
             room_name=room_names.append,
@@ -246,6 +248,7 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
     )
     try:
         await asyncio.wait_for(admitted.wait(), 1)
+        assert len(connections) == 1 and connections[0] >= 0
         room = FakeRTC.rooms[0]
         agent = room.remote_participants["agent"]
         other = FakeParticipant()

@@ -10,6 +10,8 @@ Linux Python client for the [Lumivox](https://github.com/LumivoxAI) voice assist
 
 After admission and catch-up, live microphone audio no longer waits for WakeLab speech decisions. Update the agent and client together: [turn timing](doc/en/usage.md#turn-timing) requires numbered speech and reply events. `turn_latency` reports an estimated delay or a reason it is unknown, not a physical speaker measurement.
 
+The household server requests content-free activation and reply timings on normal startup, even without VictoriaMetrics. The client sends them over the authenticated control connection only for conversations granted with `telemetry: true`.
+
 If the terminal reports invalid UTF-8, the client discarded that answer. Check the code again and enter `y` or `yes` only if it matches. The three-minute pairing deadline does not restart.
 
 Model downloads can use your proxy. Local LiveKit signaling connects directly, including when using the pinned TLS bridge. No shell changes are needed.

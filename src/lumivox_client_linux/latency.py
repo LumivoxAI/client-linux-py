@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from lumivox_core.logger import Logger
 
 from .positions import Positions
+from .telemetry import Telemetry
 
 _ROOM = re.compile(r"lumivox-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _LIMIT = 64
@@ -48,6 +49,7 @@ class Reply:
 class TurnLatency:
     def __init__(self, logger: Logger, *, wake: bool = False) -> None:
         self._logger = logger
+        self.telemetry: Telemetry | None = None
         self._mode = "wake_vad" if wake else "level"
         self._room_tag: str | None = None
         self.positions = Positions(level=not wake)
@@ -231,9 +233,7 @@ class TurnLatency:
         estimate = (
             round((rendered - local) / 1e6, 1) if not reason and rendered is not None and local is not None else None
         )
-        self._logger.info(
-            "turn_latency",
-            room_tag=self._room_tag,
+        fields = dict(
             reply=number,
             turn=item.turn,
             speech_end=item.speech_end,
@@ -250,6 +250,9 @@ class TurnLatency:
             source_gap_frames=end.gap if end else None,
             missing_frames=end.missing if end else None,
         )
+        self._logger.info("turn_latency", room_tag=self._room_tag, **fields)
+        if self.telemetry is not None:
+            self.telemetry.turn(fields)
 
     def close(self) -> None:
         if self._orphan:

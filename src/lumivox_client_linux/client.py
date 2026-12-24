@@ -21,6 +21,7 @@ from .config import Config, Settings, endpoint
 from .uplink import Uplink, WakeBuffer
 from .latency import TurnLatency
 from .firmware import Firmware
+from .telemetry import Telemetry
 
 type PCM = NDArray[np.int16]
 
@@ -58,6 +59,8 @@ class Session:
         self.actual = {"microphone": "", "speaker": ""}
         self.error = ""
         self.request = ""
+        self._requested = 0.0
+        self._telemetry_drops = 0
         self.media: asyncio.Task[None] | None = None
         self.source = Uplink(wake=self.wake is not None)
         self._wake_buffer = WakeBuffer()
@@ -87,7 +90,8 @@ class Session:
         self.request = str(uuid4())
         if light := self.array.lighting:
             light.start(mode == "wake")
-        self.deadline = time.monotonic() + 5
+        self._requested = time.monotonic()
+        self.deadline = self._requested + 5
         await self.send("activate", id=self.request, mode=mode, level=self.level)
 
     async def end(self, reason: str, *, notify: bool = True) -> None:
@@ -117,6 +121,8 @@ class Session:
                 failure = type(result).__name__
             self.media = None
         self._latency.close()
+        if self._latency.telemetry is not None:
+            self._telemetry_drops = await self._latency.telemetry.close(disconnected=reason == "session_closed")
         if previous:
             self.log.info("conversation_ended", reason=reason, error=failure)
         self.source = Uplink(wake=self.wake is not None)
@@ -523,12 +529,19 @@ class Session:
                 await self.end(reason, notify=False)
             elif kind == "grant" and self.media is None:
                 url = endpoint(message["url"])
-                self.deadline = time.monotonic() + ADMISSION_SECONDS
-
+                granted = time.monotonic()
+                self.deadline = granted + ADMISSION_SECONDS
                 request = self.request
+                telemetry = None
+                if message.get("telemetry") is True:
+                    telemetry = Telemetry(self.ws, request, self._requested, granted, self._telemetry_drops)
+                    self._latency.telemetry = telemetry
 
                 def admitted() -> None:
-                    self.deadline = time.monotonic() + 30
+                    now = time.monotonic()
+                    self.deadline = now + 30
+                    if telemetry is not None:
+                        telemetry.activation(now)
                     if self.request == request and (light := self.array.lighting):
                         light.admitted()
 
@@ -551,6 +564,7 @@ class Session:
                             self.state,
                             admission_deadline=self.deadline,
                             admitted=admitted,
+                            connected=telemetry.connected if telemetry is not None else None,
                             room_name=latency.room,
                             user_speech=user_speech,
                             reply=latency.reply,

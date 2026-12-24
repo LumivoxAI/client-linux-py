@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import aiohttp
 from lumivox_devicelab import SourceSpan
 from lumivox_core.logger import Logger
 
@@ -11,6 +12,7 @@ from lumivox_client_linux import latency
 from lumivox_client_linux.uplink import Uplink
 from lumivox_client_linux.latency import TurnLatency
 from lumivox_client_linux.positions import Positions
+from lumivox_client_linux.telemetry import Telemetry
 
 
 @pytest.fixture
@@ -42,6 +44,46 @@ async def audio(timing: TurnLatency, now: int, reason: str | None = None) -> Non
     task = asyncio.create_task(render())
     timing.accepted(ticket, now + 200_000_000, 160, 0.05, task)
     await task
+
+
+@pytest.mark.asyncio
+async def test_telemetry_send_failure_and_measurements(clock: list[int]) -> None:
+    ws = Mock(spec=aiohttp.ClientWebSocketResponse)
+    ws.send_json.side_effect = [ConnectionResetError(), None, None]
+    timing = TurnLatency(Mock(spec=Logger), wake=True)
+    reports = Telemetry(ws, "123e4567-e89b-42d3-a456-426614174000", 1, 2, 0)
+    timing.telemetry = reports
+    reports.activation(3)
+    await asyncio.sleep(0)
+    for number, reason in enumerate((None, "private error"), 1):
+        speech(timing, number, clock[0])
+        timing.reply("begin", number, 0, 0)
+        await audio(timing, clock[0], reason)
+        timing.reply("done", number, number, number)
+        clock[0] += 1_000_000_000
+    timing.close()
+    assert await reports.close(disconnected=False) == 1
+    _, estimated, unknown = [call.args[0] for call in ws.send_json.await_args_list]
+    assert estimated == dict(
+        type="latency",
+        id="123e4567-e89b-42d3-a456-426614174000",
+        drops=1,
+        reply=1,
+        turn=1,
+        speech_end=1,
+        local_detector="wake_vad",
+        quality="estimated",
+        reason="ok",
+        estimated_response_ms=341,
+        local_speech_end_to_accept_ms=291,
+        speech_end_to_accept_ms=200,
+        mic_queue_at_speech_end_ms=50,
+        mic_queue_ms=10,
+        playback_queue_ms=50,
+        source_gap_frames=None,
+        missing_frames=None,
+    )
+    assert unknown["reason"] == "other" and unknown["estimated_response_ms"] is None
 
 
 @pytest.mark.asyncio

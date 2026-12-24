@@ -33,6 +33,136 @@ class _WebSocket:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [None, False, 1, "true", True])
+async def test_grant_timing_before_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: object) -> None:
+    now = 10.0
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now))
+    ws = _WebSocket()
+    session = Session(
+        Config.load(tmp_path / "test.toml"), Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, ws), None
+    )
+    session.actual = {"speaker": "out", "microphone": "in"}
+
+    async def media(*args: Any, **kwargs: Any) -> None:
+        nonlocal now
+        if kwargs["connected"]:
+            kwargs["connected"](0.0126)
+        now += 0.125
+        kwargs["admitted"]()
+        reply = kwargs["reply"]
+        reply("begin", 1, 0, 0)
+        reply("cancel", 1, 0, 0)
+        reply("begin", 2, 0, 0)
+        reply("cancel", 2, 3, 4)
+        reply("cancel", 2, 3, 4)
+        reply("begin", 3, 0, 0)
+        reply("done", 3, 5, 6)  # Finalized only during teardown.
+
+    monkeypatch.setattr(client, "converse", media)
+    await session.activate("manual")
+    request = session.request
+    now += 0.25
+    grant: dict[str, Any] = dict(type="grant", id=request, url="ws://localhost", token="private")
+    if flag is not None:
+        grant["telemetry"] = flag
+    await session.receive(grant)
+    assert session.media
+    await session.media
+    await session.end("media_ended")
+    assert ws.messages[-1] == {"type": "end", "id": request}
+    if flag is not True:
+        assert len(ws.messages) == 2
+        return
+    activation, cancelled, closed = ws.messages[1:-1]
+    assert activation == dict(
+        type="activation_latency",
+        id=request,
+        drops=0,
+        outcome="admitted",
+        request_to_grant_ms=250,
+        grant_to_admit_ms=125,
+        rtc_connect_ms=13,
+    )
+    assert cancelled == dict(
+        type="latency",
+        id=request,
+        drops=0,
+        reply=2,
+        turn=3,
+        speech_end=4,
+        local_detector="level",
+        quality="unknown",
+        reason="cancelled",
+        estimated_response_ms=None,
+        local_speech_end_to_accept_ms=None,
+        speech_end_to_accept_ms=None,
+        mic_queue_at_speech_end_ms=None,
+        mic_queue_ms=None,
+        playback_queue_ms=None,
+        source_gap_frames=None,
+        missing_frames=None,
+    )
+    assert closed == dict(cancelled, reply=3, turn=5, speech_end=6, reason="session_closed")
+
+
+@pytest.mark.asyncio
+async def test_stalled_telemetry_does_not_block_control_or_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _WebSocket()
+    config = Config.load(tmp_path / "test.toml")
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    blocked = asyncio.Event()
+    attempts: list[str] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "activation_latency" and not attempts:
+            attempts.append(message["id"])
+            blocked.set()
+            await asyncio.Future[None]()
+        ws.messages.append(message)
+
+    async def media(*args: Any, **kwargs: Any) -> None:
+        if not attempts:
+            kwargs["admitted"]()
+            await blocked.wait()
+            for i in range(1, 41):
+                kwargs["reply"]("begin", i, 0, 0)
+                kwargs["reply"]("cancel", i, i, i)
+        else:
+            raise ConnectionError("private")
+
+    monkeypatch.setattr(ws, "send_json", send)
+    monkeypatch.setattr(client, "converse", media)
+    async with asyncio.timeout(2):
+        for connection in range(2):
+            session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, ws), None)
+            session.actual = {"speaker": "out", "microphone": "in"}
+            for _ in range(2 if not connection else 1):
+                await session.activate("manual")
+                request = session.request
+                await session.receive(
+                    dict(type="grant", id=request, url="ws://localhost", token="opaque", telemetry=True)
+                )
+                assert session.media
+                await asyncio.wait({session.media})
+                await session.end("media_ended")
+                assert ws.messages[-1] == dict(type="end", id=request)
+    assert attempts == [ws.messages[0]["id"]]
+    assert [m["type"] for m in ws.messages] == ["activate", "end"] + ["activate", "activation_latency", "end"] * 2
+    for index, drops in ((3, 41), (6, 0)):
+        assert ws.messages[index] == dict(
+            type="activation_latency",
+            id=ws.messages[index - 1]["id"],
+            drops=drops,
+            outcome="not_admitted",
+            request_to_grant_ms=0,
+            grant_to_admit_ms=None,
+            rtc_connect_ms=None,
+        )
+
+
+@pytest.mark.asyncio
 async def test_manual_quiet_word_survives_backlogged_silence(tmp_path: Path) -> None:
     config = Config.load(tmp_path / "test.toml")
     session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, _WebSocket()), None)

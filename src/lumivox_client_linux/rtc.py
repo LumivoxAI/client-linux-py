@@ -31,6 +31,7 @@ async def converse(
     *,
     admission_deadline: float | None = None,
     admitted: Callable[[], None] | None = None,
+    connected: Callable[[float], None] | None = None,
     user_speech: Callable[[bool, int], None] | None = None,
     reply: Callable[[str, int, int, int], None] | None = None,
     sent: Callable[[int], None] | None = None,
@@ -177,7 +178,10 @@ async def converse(
     receiver: asyncio.Task[None] | None = None
     stop_waiter: asyncio.Task[bool] | None = None
     try:
+        started = time.monotonic()
         await asyncio.wait_for(room.connect(url, token), timeout=_SIGNALING_TIMEOUT_SECONDS)
+        if connected is not None:
+            connected(time.monotonic() - started)
         if room_name is not None:
             room_name(room.name)
         # Publish updates the SDK's SID map after native acknowledgement. Cancelling

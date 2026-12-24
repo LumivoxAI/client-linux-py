@@ -94,6 +94,10 @@ If readback succeeds but the ring stays dark, check that Devicelab supports WS28
 
 ## Turn timing
 
+The household server requests timings on normal `just start`, even without VictoriaMetrics. No client setting is needed. Only a grant with the JSON boolean `telemetry: true` enables reports for that conversation. The client sends the activation UUID, reply/turn/speech IDs, timing and queue estimates, frame gaps, detector, outcome, reason and loss count over the authenticated control WebSocket. No audio, text, fingerprints or credentials are included in these reports. Local logging is independent.
+
+`activation_latency` measures request to grant and grant to admission. The latter includes `rtc_connect_ms`; do not add them. Failed admission yields `not_admitted` and no admission duration. `latency` covers only final replies with three positive IDs. Times are rounded to whole milliseconds; unavailable values are null. Reports can be lost under load or on disconnect and are never retried. `drops` is cumulative per connection, not per report; the last losses may go unseen.
+
 After admission and catch-up, the client sends live microphone audio without waiting for WakeLab. Detection still controls interruption. If sending stalls, the client can switch back to classified audio. Once a full 1.2-second pause has been queued, catch-up can discard extra confirmed silence but keeps all audio still awaiting classification.
 
 Upgrade both peers together. The agent must send numbered `lumivox.user_speech` events and `lumivox.reply` begin and completion or cancellation events. Old unnumbered boundaries no longer extend the listening window. Look for INFO `turn_latency` after the reply outcome, not on the first frame. No audio or text is logged.
