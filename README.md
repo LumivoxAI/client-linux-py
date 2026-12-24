@@ -28,6 +28,8 @@ A cold agent can take up to 95 seconds to become ready after admission. The loca
 
 After a reply, the microphone stays live for another **30 seconds** by default. Existing values are preserved. To use the new window on an older installation, set `follow_up = 30` at the top of `client.toml`, before any table.
 
+If you interrupt a reply, playback waits for the agent to enter `speaking` again. A late or missing transition can cut off the start or all of the next reply.
+
 The active agent can extend listening if it hears speech missed locally. This separate hold lasts up to 30 seconds from speech start if the end signal is lost, or up to 15 seconds after speech ends while waiting for a reply. Stop, mute and disconnection take priority.
 
 If `capture_failed` appears, check `reason` in the terminal. The client ends the interrupted conversation rather than sending incomplete audio.

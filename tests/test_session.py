@@ -174,6 +174,66 @@ async def test_wake_cutover_rejects_oversized_undecided_audio(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["cancel", "resume", "draining", "late_state", "continuous", "reset"])
+async def test_cut_blocks_tail_until_agent_reenters_speaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    config = Config.load(tmp_path / "test.toml")
+    session = Session(config, Mock(spec=Logger), cast(aiohttp.ClientWebSocketResponse, _WebSocket()), None)
+    session.actual = {"speaker": "out", "microphone": "in"}
+    session.request = "manual"
+    tail = np.full(160, 3000, dtype=np.int16)
+    first = np.full(160, 5000, dtype=np.int16)
+    submitted: list[client.PCM] = []
+
+    async def play(audio: Audio, pcm: client.PCM) -> None:
+        submitted.append(pcm)
+
+    async def silence(audio: Audio) -> None:
+        await session.play(tail)  # The receiver can run while the old speaker stops.
+
+    monkeypatch.setattr(Audio, "play", play)
+    monkeypatch.setattr(Audio, "silence", silence)
+    monkeypatch.setattr(Audio, "playing", lambda audio: case in ("draining", "late_state"))
+    session.media = asyncio.create_task(asyncio.sleep(60))
+    try:
+        session.state("listening")
+        if case != "late_state":
+            session.state("speaking")
+        if case == "draining":
+            session.state("listening")
+        if case in ("cancel", "continuous"):
+            session._latency.reply("begin", 1, 0, 0)
+        await session.capture(tail)
+        if case == "reset":
+            await session.end("local_stop")
+            session.request = "another"
+        else:
+            if case != "draining":
+                session.state("speaking")  # Duplicate or late first state.
+            await session.play(tail)
+            if case == "continuous":
+                session._latency.reply("begin", 2, 0, 0)
+                session.state("speaking")
+                await session.play(tail)
+            session.state("listening")
+            for _ in range(8):
+                await session.play(tail)
+            if case == "cancel":
+                session._latency.reply("cancel", 1, 0, 0)
+                await session.play(tail)
+                session.state("thinking")
+                session._latency.reply("begin", 2, 0, 0)
+                await session.play(tail)
+            assert session.last_sound == 0
+            session.state("speaking")
+        await session.play(first)
+        assert len(submitted) == 1 and submitted[0] is first
+    finally:
+        await session.end("local_stop")
+
+
+@pytest.mark.asyncio
 async def test_reply_timing_removes_wake_lookahead_and_requires_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

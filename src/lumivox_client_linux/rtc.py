@@ -82,11 +82,12 @@ async def converse(
 
     def update_state(participant: rtc.RemoteParticipant) -> None:
         nonlocal last_state
+        if agent_identity is None or participant is not ready_agents.get(agent_identity) or stopped.is_set():
+            return
         value = participant.attributes.get(_AGENT_STATE_ATTRIBUTE)
-        if is_agent(participant) and value in {"speaking", "listening", "thinking"} and value != last_state:
+        if value in {"speaking", "listening", "thinking"} and value != last_state:
             last_state = value
-            if ready.is_set():
-                state(value)
+            state(value)
 
     def refresh_ready() -> None:
         nonlocal agent_identity
@@ -233,8 +234,7 @@ async def converse(
             raise ConnectionError("LiveKit conversation ended before the agent was ready")
         if admitted is not None:
             admitted()
-        if last_state is not None:
-            state(last_state)
+        update_state(ready_agents[agent_identity])
 
         async def send_microphone() -> None:
             while True:

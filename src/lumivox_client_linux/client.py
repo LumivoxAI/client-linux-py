@@ -66,6 +66,7 @@ class Session:
         self._user_speaking = False
         self._hold_until = 0.0
         self.agent = ""
+        self._seen_speaking = False
         self.interrupted = False
         self.last_sound = 0.0
         self.speaking = False
@@ -122,6 +123,7 @@ class Session:
         self._wake_buffer = WakeBuffer()
         self._latency = TurnLatency(self.log, wake=self.wake is not None)
         self.agent = ""
+        self._seen_speaking = False
         self.level = self.last_sound = 0.0
         self._background = 0.0
         self.interrupted = self.speaking = False
@@ -159,8 +161,11 @@ class Session:
                 self.deadline = time.monotonic() + 15
             elif value == "listening" and self.last_sound:
                 self.deadline = time.monotonic() + self.config.follow_up
-            if value != "speaking":
-                self.interrupted = False
+            if value == "speaking":
+                # The first state can lag its own PCM. Only re-entry signals resume or a new answer.
+                if self._seen_speaking:
+                    self.interrupted = False
+                self._seen_speaking = True
 
     def _mic_queue(self) -> int:
         return self.source.samples + self.source.silence + self._wake_buffer.waiting
@@ -250,7 +255,7 @@ class Session:
                 continue
             now = time.monotonic()
             if speech and not self.speaking and (self.audio.playing() or self.agent == "speaking"):
-                self.interrupted = self.agent == "speaking"
+                self.interrupted = True
                 self._latency.interrupt()
                 await self.audio.silence()
                 if light is not None:

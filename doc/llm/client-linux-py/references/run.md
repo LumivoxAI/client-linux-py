@@ -43,6 +43,8 @@ A private adjacent `.firmware.json` interlock protects the workflow; do not copy
 
 ## Operation
 
+If playback goes silent after an interruption, distinguish it from microphone failure. Playback waits for the agent to re-enter `speaking`, including after a false interruption. A late or missing transition can suppress part or all of a reply. Stop and start a new conversation if silence persists.
+
 After local reply playback the microphone stays live for 30 seconds by default on new installations or when the key is absent. Existing values, including five seconds, are preserved. To opt in on an existing installation, set `follow_up = 30` before the first TOML table.
 
 The microphone can stay live beyond `follow_up` when the selected ready agent signals user speech in the current conversation. Markers contain no text. A lost end holds for at most 30 seconds from start; a timely end allows up to 15 seconds for the reply. Audible playback restores normal follow-up timing. Stop, mute or disconnect takes priority. For a cut-off turn check `conversation_ended` → `reason`: `expired` is a timeout, `media_failed` an RTC failure, `local_stop` or `remote_stop` an explicit stop.

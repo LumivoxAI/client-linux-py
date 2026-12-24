@@ -230,13 +230,14 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
     events: list[tuple[bool, int]] = []
     replies: list[tuple[str, int, int, int]] = []
     room_names: list[str] = []
+    states: list[str] = []
     task = asyncio.create_task(
         client_rtc.converse(
             "wss://example.test",
             "opaque",
             source,
             _noop,
-            _noop_state,
+            states.append,
             admitted=admitted.set,
             user_speech=lambda active, sequence: events.append((active, sequence)),
             reply=lambda *event: replies.append(event),
@@ -249,7 +250,13 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
         agent = room.remote_participants["agent"]
         other = FakeParticipant()
         other.identity = "a-new-agent"
+        other.attributes = {"lumivox.ready": "1", "lk.agent.state": "speaking"}
         room.handlers["participant_connected"](other)
+        room.handlers["participant_attributes_changed"](other.attributes, other)
+        assert states == ["listening"]
+        agent.attributes = dict(other.attributes)
+        room.handlers["participant_attributes_changed"](agent.attributes, agent)
+        assert states == ["listening", "speaking"]
         packet = SimpleNamespace(participant=agent, data=b"start:1", topic="lumivox.user_speech", kind=1)
         send = room.handlers["data_received"]
         for change in (

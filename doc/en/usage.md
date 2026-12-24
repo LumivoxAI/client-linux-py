@@ -42,6 +42,8 @@ Refuse mismatches. For a known certificate replacement, lost credentials, or int
 
 **The microphone can stay live beyond `follow_up`.** During an active conversation only the selected ready agent can signal that it hears you. It sends start/end markers, not text. If the end marker is lost, the extra hold expires 30 seconds after start. After a timely end, the client allows up to 15 seconds for the reply. Audible playback returns to normal `follow_up` timing. Stop, mute or disconnect overrides either hold. Check `conversation_ended.reason` in the terminal: `expired` indicates timeout, `media_failed` an RTC error, `local_stop` or `remote_stop` an explicit stop.
 
+When you interrupt a reply, the client stops playback. It waits for the agent to enter `speaking` again, whether resuming after a false interruption or starting a new reply. A late or missing transition can suppress part or all of the reply. If playback stays silent, stop the conversation and start a new one.
+
 If a conversation stops with `capture_failed`, check `reason` in the terminal or the error in the GUI. A capture queue overflow, microphone restart or lost AEC route interrupts audio. Wait for the routes to recover, then repeat the command. Interrupted audio is not replayed.
 
 Echo cancellation defaults to `aec = true` in `[settings]` for new clients and when the key is missing. A saved `false` stays off across upgrades and restarts. To enable it on an existing client, check **Эхоподавление** in the GUI. Select the output you actually use: its audio is the echo reference.
