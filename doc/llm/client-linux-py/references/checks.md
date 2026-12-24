@@ -10,7 +10,7 @@ After dependency edits run `just lock` and `just sync`. Check `uv workspace dir`
 
 `just audio-smoke` launches private PipeWire and WirePlumber policy with virtual devices and WebRTC AEC. `just rtc-smoke` additionally needs the sibling research environment and SFU from `just -f ../research/justfile rtc-install`, with loopback ports 17880–17882 free. It starts a temporary hub and agent, checks admission, 500/900 Hz audio, mute, stop and reconnect. Both clear inherited environment variables for their child processes and need dbus-run-session and PipeWire CLI tools. No hardware or cloud services.
 
-Run `just rtc-latency-smoke` separately with the same prerequisites. It holds agent readiness for 1150 ms and measures three tones from the virtual microphone to the RTC receiver. Expect the first to wait and the next two to arrive within 350 ms each. This uses manual activation, not wake detection or recognition.
+Run `just rtc-latency-smoke` separately with the same prerequisites. It holds agent readiness for 1150 ms and measures three tones from the virtual microphone to the RTC receiver. Expect the first to wait and the next two to arrive within 350 ms each. Require `turn_latency` with `reply/turn/speech_end = 1/1/3` and `estimated_response_ms` within 100 ms (strictly) of the independent virtual microphone end to sink monitor onset. This tolerance is a regression check, not a precision guarantee. This uses manual activation, not wake detection or recognition. The uplink limit is not an end-to-end response bound.
 
 Run serially. Each of these three recipes accepts a client virtual environment directory as its first argument (default `.venv`). Audio smoke interrupts a backpressured submission and resumes playback.
 

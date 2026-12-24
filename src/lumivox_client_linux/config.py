@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import socket
 from uuid import UUID, uuid4
 from typing import Any
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from dataclasses import asdict, dataclass
+from dataclasses import field, asdict, replace, dataclass
 from urllib.parse import urlsplit
 
 import tomlkit
@@ -80,6 +81,40 @@ class Settings:
             raise ValueError("Expected boolean flags")
 
 
+type ControlValue = bool | int | float | str
+
+
+@dataclass(frozen=True)
+class XvfPreference:
+    revision: int = 0
+    channel: int | None = None
+    values: dict[str, ControlValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.revision) is not int or not 0 <= self.revision < 2**63:
+            raise ValueError("Invalid XVF revision")
+        if self.channel is not None and (type(self.channel) is not int or self.channel < 0):
+            raise ValueError("Invalid XVF channel")
+        if not isinstance(self.values, dict) or any(
+            type(value) not in (bool, int, float, str) or (isinstance(value, float) and not math.isfinite(value))
+            for value in self.values.values()
+        ):
+            raise ValueError("Invalid XVF controls")
+
+
+@dataclass(frozen=True)
+class LightingPreference:
+    revision: int = 0
+    enabled: bool = False
+    brightness: int = 60
+
+    def __post_init__(self) -> None:
+        if type(self.revision) is not int or not 0 <= self.revision < 2**63:
+            raise ValueError("Invalid lighting revision")
+        if type(self.enabled) is not bool or type(self.brightness) is not int or not 1 <= self.brightness <= 100:
+            raise ValueError("Invalid lighting preference")
+
+
 @dataclass
 class Config:
     path: Path
@@ -91,6 +126,9 @@ class Config:
     revision: int
     wake: dict[str, Any] | None
     last_url: str = ""
+    xvf: dict[tuple[str, str], XvfPreference] = field(default_factory=dict)
+    bindings: dict[str, str] = field(default_factory=dict)
+    lighting: dict[tuple[str, str], LightingPreference] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -130,11 +168,24 @@ class Config:
             wake,
             last,
         )
+        config.bindings = data.get("xvf_bindings", {})
+        if not isinstance(config.bindings, dict) or not all(isinstance(v, str) for v in config.bindings.values()):
+            raise ValueError("Invalid XVF bindings")
+        for entry in data.get("xvf", []):
+            identity = entry.pop("unit"), entry.pop("profile")
+            if not all(isinstance(v, str) and v for v in identity) or identity in config.xvf:
+                raise ValueError("Invalid XVF identity")
+            config.xvf[identity] = XvfPreference(**entry)
+        for entry in data.get("xvf_lighting", []):
+            identity = entry.pop("unit"), entry.pop("profile")
+            if not all(isinstance(v, str) and v for v in identity) or identity in config.lighting:
+                raise ValueError("Invalid lighting identity")
+            config.lighting[identity] = LightingPreference(**entry)
         config._write(config.settings, revision, last)
         state.unlink(missing_ok=True)
         return config
 
-    def _write(self, settings: Settings, revision: int, last: str) -> None:
+    def _write(self, settings: Settings, revision: int, last: str, *, array: bool = False) -> None:
         original = self.path.read_text() if self.path.exists() else ""
         doc = tomlkit.parse(original)
         doc.update(
@@ -153,6 +204,23 @@ class Config:
         table.update(asdict(settings))
         if self.wake is not None and "wake" not in doc:
             doc["wake"] = self.wake
+        if array:
+            doc["xvf_bindings"] = self.bindings
+            if self.lighting:
+                doc["xvf_lighting"] = [
+                    dict(unit=unit, profile=profile, **asdict(pref)) for (unit, profile), pref in self.lighting.items()
+                ]
+            if self.xvf:
+                doc["xvf"] = [
+                    dict(
+                        unit=unit,
+                        profile=profile,
+                        revision=pref.revision,
+                        values=pref.values,
+                        **({"channel": pref.channel} if pref.channel is not None else {}),
+                    )
+                    for (unit, profile), pref in self.xvf.items()
+                ]
         content = tomlkit.dumps(doc)
         if original == content:
             return
@@ -163,6 +231,24 @@ class Config:
             os.replace(file.name, self.path)
         finally:
             Path(file.name).unlink(missing_ok=True)
+
+    def bind_xvf(self, microphone: str, unit: str) -> None:
+        if self.bindings.get(microphone) != unit:
+            updated = self.bindings | {microphone: unit}
+            config = replace(self, bindings=updated)
+            config._write(self.settings, self.revision, self.last_url, array=True)
+            self.bindings = updated
+
+    def save_lighting(self, key: tuple[str, str], pref: LightingPreference) -> None:
+        updated = self.lighting | {key: pref}
+        replace(self, lighting=updated)._write(self.settings, self.revision, self.last_url, array=True)
+        self.lighting = updated
+
+    def save_xvf(self, key: tuple[str, str], pref: XvfPreference) -> None:
+        updated = self.xvf | {key: pref}
+        config = replace(self, xvf=updated)
+        config._write(self.settings, self.revision, self.last_url, array=True)
+        self.xvf = updated
 
     def save(self, settings: Settings, revision: int) -> None:
         self._write(settings, revision, self.last_url)

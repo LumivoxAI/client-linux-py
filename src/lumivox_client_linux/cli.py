@@ -15,7 +15,7 @@ from .config import Config
 from .transport import PairingError, reset
 
 
-async def run(config: Config, token: str, manual: bool) -> None:
+async def run(config: Config, token: str, manual: bool, allowed: tuple[str, str] | None = None) -> None:
     from .connection import connect
 
     commands: asyncio.Queue[str] = asyncio.Queue(1)
@@ -34,7 +34,7 @@ async def run(config: Config, token: str, manual: bool) -> None:
     loop.add_signal_handler(signal.SIGUSR1, enqueue, "manual")
     loop.add_signal_handler(signal.SIGUSR2, enqueue, "stop")
     try:
-        await connect(config, get_logger(), token, commands, manual)
+        await connect(config, get_logger(), token, commands, manual, allowed)
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
         loop.remove_signal_handler(signal.SIGUSR1)
@@ -51,6 +51,10 @@ def main() -> None:
     sub.add_parser("reset", help="forget pairing and cached address; keep ID and preferences")
     start = sub.add_parser("run", help="open configured devices; USR1 activates, USR2 stops")
     start.add_argument("--activate", action="store_true", help="one manual activation on initial connection")
+    start.add_argument("--allow-xvf-flash", metavar="UNIT:TARGET", help="authorize one confirmed XVF Upgrade attempt")
+    recovery = sub.add_parser("recover-xvf", help="verify manual recovery locally; may reset USB, never flash")
+    recovery.add_argument("--microphone", required=True, help="exact PipeWire microphone ID")
+    recovery.add_argument("--confirm-reset", required=True, action="store_true", help="allow reset and local PCM check")
     args = parser.parse_args()
     mode = LogMode.DEV if args.action == "run" and sys.stdout.isatty() else LogMode.PROD
     configure_logging(LoggingConfig(application="lumivox-client", mode=mode))
@@ -77,13 +81,30 @@ def main() -> None:
                 config.cache_url("")
                 print("Pairing removed. Compare codes again on the next run.")
                 return
+            from .firmware import Firmware, permission
+
+            if args.action == "recover-xvf":
+                from lumivox_devicelab import DevicelabError
+
+                try:
+                    asyncio.run(Firmware(config).recover(get_logger(), args.microphone))
+                except (DevicelabError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                    parser.error(
+                        f"Recovery not verified ({type(exc).__name__}); check original board, port and idle ALSA"
+                    )
+                print("XVF recovery verified. Restart the client normally.")
+                return
+            try:
+                allowed = permission(args.allow_xvf_flash) if args.allow_xvf_flash is not None else None
+            except ValueError:
+                parser.error("--allow-xvf-flash requires UNIT:TARGET (64 lowercase hex digits and a stereo image ID)")
             token = ""
             if config.url.startswith("ws://"):
                 token = os.environ.get("LUMIVOX_DEVICE_TOKEN", "")
                 if len(token) < 32 or not token.isascii() or not token.isprintable():
                     parser.error("loopback ws diagnostics require LUMIVOX_DEVICE_TOKEN (32+ ASCII characters)")
             print(f"lumivox-client PID {os.getpid()}", flush=True)
-            asyncio.run(run(config, token, args.activate))
+            asyncio.run(run(config, token, args.activate, allowed))
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except PairingError as exc:

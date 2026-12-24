@@ -6,6 +6,8 @@ Linux voice endpoint: `lumivox-client-linux` (import `lumivox_client_linux`). Se
 
 ## Install with a Devicelab wheel
 
+Require a build with `Xvf3800Session.check_capture` even without an array. Older wheels with the same version are incompatible.
+
 Use a client checkout on Linux x86_64 with `/usr/bin/python3` (CPython 3.13 or 3.14), Git, [uv](https://docs.astral.sh/uv/) and [just](https://just.systems/). Obtain a trusted Devicelab 0.2.0 wheel (`cp313-abi3`) and its SHA-256 from the producer. Install its runtime libraries (PipeWire, WebRTC Audio Processing, SpeexDSP and libsndfile) and run WirePlumber for audio. No local Rust, GStreamer or PyGObject required.
 
 Upgrading? Stop the old client. Keep its `.venv`, TOML and adjacent credentials intact. Use the same configuration with the new executable; no reset or re-pairing is needed.
@@ -58,13 +60,44 @@ Model downloads retain your proxy settings. LiveKit connects directly to the loc
 
 For diagnostics `"$venv/bin/lumivox-client" run --activate` requests one manual start; `kill -USR1 PID` starts and `kill -USR2 PID` stops a conversation. Only for explicit loopback `ws://127.0.0.1:17433` use a matching preregistered `LUMIVOX_DEVICE_TOKEN` (32+ printable ASCII characters) in the process environment, never TOML or logs.
 
+## Owner-only firmware update and recovery
+
+Firmware flashing is destructive and is not routine troubleshooting. It is denied by default. Only an authorized owner should use it with a compatible XVF unit and a live, trusted panel. Normal client operation does not flash. Never unplug or detach the unit during an update.
+
+Only `2.1.0-16k2` ↔ `2.1.1-16k2` is allowed. Stop the client for recovery and use the exact same `--config` and XDG state as the installation. Recovery command: `lumivox-client recover-xvf --microphone ID --confirm-reset`; do not add `-D`. For a flash attempt, explicit opt-in is `lumivox-client run --allow-xvf-flash UNIT:TARGET`; it permits one attempt in that process, not retries. Preflight requires an idle live panel, no detach, the same connection for the 120-second window, UUIDv4 and matching device identity. A settings or route change invalidates authorization, and the panel must confirm. No fallback target is allowed.
+
+Leave ALSA nodes idle; the SDK waits up to 15 seconds for ALSA busy state to clear. If network is lost, keep the unit connected and wait for installation to finish. Do not retry or power-cycle; the result appears on the next hello. The private adjacent `.firmware.json` interlock is not authorization and must not be copied or edited. Saved target profiles include only compatible preferences; there is no cross-profile migration. The SDK receipt is not evidence that real-client flashing has been validated: no real client flash has been validated. Treat firmware and recovery as a hardware risk, not an ordinary install/update.
+
+## Seeed XVF3800
+
+Select the array microphone explicitly and keep external PC speakers selected in `/clients`. Neither array endpoint is picked automatically. Allow the client user read/write access to the selected USB device and read access to its sysfs and ALSA metadata. Devicelab checks the exact build and layout (verified 2.1.0 stereo S16LE 16 kHz). An ambiguous, missing or incompatible bound microphone stops input, not a switch to a different device. Check USB permissions, the selected ID and the format before retrying.
+
+Select a zero-based output slot, not a physical capsule. The client takes only that slot before WebRTC or direct mono capture. Slot 0 is provisional. Changes interrupt a conversation. Compare requested controls with actual readback and the active channel; an error is not confirmation. The client remembers overrides per unit and compatible profile in `client.toml`, including offline changes received on reconnect. Reset clears overrides and restores changed values to the session baseline, not factory defaults. Normal disconnect attempts restoration; unplugging can prevent it. No flash writes. Button samples may miss short presses and do not indicate mute. Unknown physical mute is not an unmute command; software mute stays independent.
+
+The client checks ALSA capture status under `/proc/asound` before admitting the first buffered samples and about once a second thereafter. No test tone is played. On `unhealthy` the client closes its own audio and ends the conversation. It tries the bound microphone again after one second (at most one fast retry per minute), then uses the normal idle rescan. Wait for the active channel and start a new command. If the error persists, check ALSA status access and shared PipeWire graph timing. This check can miss faults between polls and does not certify sound quality.
+
+### Direction diagnostics
+
+With `Xvf3800Session.direction`, a supported array and an updated hub, check the selected device in `/clients`. Even when idle, the client sends estimates about once a second, not audio. `doa` indicates capability, not a current reading. Software mute, physical mute, unknown physical mute, route loss or unavailable readings suppress `direction`. A failed direction read alone does not interrupt capture.
+
+`speech` is firmware activity. `angle_deg` is a speech estimate (0–359°), not speaker identity. `azimuth_deg` (0 to <360°) and `energy` (native `SPENERGY`, not dB) follow beams 1, 2, free, auto. Null means unavailable, not zero. Angles are board-relative; verify orientation with a known source before interpreting them in a room. `age_ms` starts at the client read, not the last settings update. Treat readings aged 3 seconds or more as stale. Direction does not control activation or lighting.
+
+### Conversation lighting
+
+With a compatible ring, Devicelab `Xvf3800Session.set_led` and an updated hub, set **Световая индикация** and brightness (1–100%) online in `/clients`. Default off, 60%. Previously saved values, including 30%, stay unchanged. Changes apply during a conversation and persist per unit and profile, independently of audio controls. Off requests darkness, not a rainbow. Hardware mute takes priority; check the actual state and error separately from the saved switch. LED errors do not stop audio. On `rejected` check the selected unit and config write access, refresh and retry.
+
+Violet rises gradually on accepted wake unless speech takes over. Manual start skips this. A slow violet wave without going dark (4.4 s) means ready after admission. One soft blue band on violet follows microphone level; a rotating sector with a fading tail (3.3 s per turn) means waiting. Two opposing bands follow accepted local playback, not server synthesis or measured room sound. Interruption cuts the reply effect. Normal completion fades out; a conversation failure produces three gentle red pulses of about one second each. Neither animation extends the conversation. The panel may briefly show `unknown`. Disable and disconnect request immediate darkness when reachable.
+
+If readback succeeds but the ring stays dark, check that Devicelab supports WS2812 power control (GPO[3]). Verify visually. After a crash, unplug or power loss the last effect or firmware default may appear until reconnection.
+
 ## Turn timing
 
 After admission and catch-up, the client sends live microphone audio without waiting for WakeLab. Detection still controls interruption. If sending stalls, the client can switch back to classified audio. Once a full 1.2-second pause has been queued, catch-up can discard extra confirmed silence but keeps all audio still awaiting classification.
 
-Look for `turn_latency` at INFO on the first non-silent reply frame accepted for playback. This is **not** the time sound reaches the speaker. No text or audio is logged.
+Upgrade both peers together. The agent must send numbered `lumivox.user_speech` events and `lumivox.reply` begin and completion or cancellation events. Old unnumbered boundaries no longer extend the listening window. Look for INFO `turn_latency` after the reply outcome, not on the first frame. No audio or text is logged.
 
-- `local_speech_end_to_accept_ms` estimates the wait from the last local speech sample, correcting for delayed WakeLab decisions. Manual-only mode uses a level threshold. Capture buffering and detection errors can affect the estimate.
-- `speech_end_to_accept_ms` measures from receipt of the server’s speech-end packet on the same local clock. It is not a network latency measurement.
+- Use `estimated_response_ms` only with `quality=estimated`. It runs from the last detected speech sample in the capture source to the first sampled playback estimate past the first non-silent reply sample. Both timestamps are local. Detection (WakeLab or a manual level threshold), virtual AEC, decoding and progress sampling limit accuracy. For timing only, manual level dips shorter than 320 ms within a single speech window are grouped. This is **not** an observed microphone-to-speaker measurement.
+- For `quality=unknown`, check `reason` and `local_reason`. For example, `protected_only` means audio was preserved without a local speech decision, `ambiguous` means the speech boundary was not unique, and `playback_gap` means playback continuity was uncertain. Do not substitute zero. Count estimated replies against server reply attempts, including missing events separately.
+- `local_speech_end_to_accept_ms` ends at playback acceptance, not rendering. `speech_end_to_accept_ms` starts on receipt of the agent's speech-end packet. Neither measures network latency.
 - `mic_queue_ms` and `playback_queue_ms` estimate client audio waiting to be sent and played at acceptance, excluding device and network latency. Compare `mic_queue_at_speech_end_ms`, sampled when the last speech block was classified, to spot backlog that drained before the reply.
-- Match `room_tag` (last eight room UUID characters) and `speech_end` (received end packets counted from one per room) with server logs only as a hint. Missing boundaries or interruptions can break the match. Missing measurements are unknown, not zero.
+- Within the room (`room_tag` is the last eight UUID characters), match `reply`, `turn` and `speech_end` to the agent logs. These are server IDs, not client packet counts. Zero turn and speech IDs mean no unique link, e.g. a greeting. Never subtract clocks on different hosts.

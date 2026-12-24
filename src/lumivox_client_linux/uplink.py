@@ -18,12 +18,25 @@ class Uplink(asyncio.Queue[PCM]):
         self._wake = wake
         self.live = False
         self.samples = 0
-        self.tail: deque[PCM] = deque()
+        self.tail: deque[tuple[PCM, int]] = deque()
+        self._queued: deque[tuple[int, int]] = deque()
+        self._cursor = 0
+        self.dequeued = 0
         self.silence = 0
         self.truncated = False
         self._gap_left = self._SEPARATOR
 
-    def offer(self, pcm: PCM, speech: bool) -> bool:
+    def _enqueue(self, pcm: PCM, start: int) -> None:
+        self.put_nowait(pcm)
+        self.samples += pcm.size
+        end = start + pcm.size
+        if self._queued and self._queued[-1][1] == start:
+            start = self._queued.pop()[0]
+        self._queued.append((start, end))
+
+    def offer(self, pcm: PCM, speech: bool, *, end: int | None = None) -> bool:
+        self._cursor = self._cursor + pcm.size if end is None else end
+        start = self._cursor - pcm.size
         if self.samples + self.silence + pcm.size > self.LIMIT and (speech or self.live or self.samples):
             if speech:
                 return False
@@ -32,11 +45,10 @@ class Uplink(asyncio.Queue[PCM]):
             self.truncated = True
         if self.live and not self.samples and not speech and pcm.size <= self.LIMIT:
             self._gap_left = max(0, self._gap_left - pcm.size)
-            self.put_nowait(pcm)
-            self.samples = pcm.size
+            self._enqueue(pcm, start)
             return True
         if not speech:
-            self.tail.append(pcm)
+            self.tail.append((pcm, start))
             self.silence += pcm.size
             if self.live or self.truncated:
                 self._advance_gap()
@@ -48,27 +60,25 @@ class Uplink(asyncio.Queue[PCM]):
         self.truncated = False
         self._flush(self.silence)
         self._gap_left = self._SEPARATOR
-        self.put_nowait(pcm)
-        self.samples += pcm.size
+        self._enqueue(pcm, start)
         return True
 
     def _keep_recent(self, limit: int) -> None:
         while self.silence > limit:
-            part = self.tail.popleft()
+            part, start = self.tail.popleft()
             skip = min(part.size, self.silence - limit)
             if skip < part.size:
-                self.tail.appendleft(part[skip:])
+                self.tail.appendleft((part[skip:], start + skip))
             self.silence -= skip
 
     def _flush(self, limit: int) -> None:
         self._gap_left = max(0, self._gap_left - limit)
         while limit:
-            part = self.tail.popleft()
+            part, start = self.tail.popleft()
             if part.size > limit:
-                self.tail.appendleft(part[limit:])
+                self.tail.appendleft((part[limit:], start + limit))
                 part = part[:limit]
-            self.put_nowait(part)
-            self.samples += part.size
+            self._enqueue(part, start)
             self.silence -= part.size
             limit -= part.size
 
@@ -86,6 +96,10 @@ class Uplink(asyncio.Queue[PCM]):
             else:
                 self._flush(self.silence)
         pcm = await super().get()
+        start, end = self._queued.popleft()
+        self.dequeued = start + pcm.size
+        if self.dequeued < end:
+            self._queued.appendleft((self.dequeued, end))
         self.samples -= pcm.size
         if not self.samples and self.silence:
             if self._wake and not self._gap_left:
@@ -118,7 +132,7 @@ class WakeBuffer:
         self._pending.clear()
         self._forwarded = self.undecided
 
-    def capture(self, source: Uplink, pcm: PCM) -> bool:
+    def capture(self, source: Uplink, pcm: PCM, end: int) -> bool:
         self.undecided += pcm.size
         # When caught up, send even the undecided suffix ahead of inference.
         # If the sender stalls, return to classified catch-up rather than
@@ -130,11 +144,14 @@ class WakeBuffer:
         if not self._direct:
             self._pending.append(pcm)
             return True
+        cursor = end - self.waiting
         while self._pending:
-            if not source.offer(self._pending.popleft(), True):
+            part = self._pending.popleft()
+            cursor += part.size
+            if not source.offer(part, True, end=cursor):
                 return False
         self._forwarded = self.undecided
-        return source.offer(pcm, True)
+        return source.offer(pcm, True, end=end)
 
     def classified(self, chunk: PCM) -> PCM | None:
         """Return only samples not yet sent; all decisions still drive VAD policy."""

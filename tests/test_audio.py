@@ -5,7 +5,14 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from lumivox_devicelab import AudioDevice, CapturedChunk, DeviceSnapshot, PlaybackSubmissionError
+from lumivox_devicelab import (
+    AudioDevice,
+    CapturedChunk,
+    DeviceSnapshot,
+    PlaybackTiming,
+    PlaybackReceipt,
+    PlaybackSubmissionError,
+)
 
 from lumivox_client_linux.audio import PCM, Audio, CaptureError, choose, _Handler
 from lumivox_client_linux.config import Settings
@@ -49,9 +56,13 @@ async def test_interrupt_blocked_submit_never_replays_old_audio(monkeypatch: pyt
         assert immediate
         stopped.set()
 
-    first.submit.side_effect = block
+    def accept(pcm: PCM) -> PlaybackReceipt:
+        submitted.append(pcm.tobytes())
+        return PlaybackReceipt(1, 0, pcm.size)
+
+    first.submit_tracked.side_effect = block
     first.stop.side_effect = stop
-    second.submit.side_effect = lambda pcm: submitted.append(pcm.tobytes())
+    second.submit_tracked.side_effect = accept
     monkeypatch.setattr("lumivox_client_linux.audio.SpeakerPlaybackPipeline", Mock(side_effect=[first, second]))
     audio = Audio(Mock(), Settings(speaker="sink"))
     await audio.start()
@@ -63,11 +74,27 @@ async def test_interrupt_blocked_submit_never_replays_old_audio(monkeypatch: pyt
         await asyncio.wait_for(audio.silence(), 2)
         assert not await asyncio.wait_for(pending, 2)
         assert not audio.playing()
-        assert await audio.play(new)
+        receipt = await audio.play(new)
+        assert receipt is not None
+        second.timing.side_effect = [PlaybackTiming(1, 2, 2, n, n * 100, None, 0, 0) for n in (1, 2)]
+        assert await audio.progress(receipt, 1) == (200, None)
         assert submitted == [old.tobytes(), new.tobytes()]
     finally:
         stopped.set()
         await audio.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [True, False])
+async def test_speaker_restart_or_gap_never_confirms_old_onset(gap: bool) -> None:
+    audio = Audio(Mock(), Settings(speaker="sink"))
+    original = Mock()
+    original.timing.return_value = PlaybackTiming(1, 2, 2, 2, 100, None, 0, int(gap))
+    audio._speaker = original
+    progress = audio.progress(PlaybackReceipt(1, 0, 2), 0)
+    if not gap:
+        audio._speaker = Mock()
+    assert await progress == (None, "playback_gap" if gap else "interrupted")
 
 
 def test_capture_overflow_discards_queued_audio_and_fails_closed() -> None:

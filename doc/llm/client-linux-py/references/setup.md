@@ -4,6 +4,8 @@ Use Linux with Git, uv, just and `/usr/bin/python3` at 3.13 or 3.14. For standal
 
 ## Binary installation and migration
 
+Require `Xvf3800Session.check_capture` in Devicelab for either installation, including generic microphones. Earlier 0.2.0 builds lack it. Obtain a matching new wheel and digest or rebuild from current sources if the import fails.
+
 Stop the old process before upgrading. Keep its `.venv`, TOML and adjacent credentials intact. Use the same configuration with the new executable; do not reset pairing.
 
 For a trusted Linux x86_64 Devicelab 0.2.0 `cp313-abi3` wheel, install its PipeWire, WebRTC Audio Processing, SpeexDSP and libsndfile runtimes. Use WirePlumber for audio. No Rust, GStreamer or GI needed. Set `wheel` to the file path, `sha256` to the producer's expected digest and `venv` to a new absolute directory under an existing parent, not `.venv`. From the client checkout:

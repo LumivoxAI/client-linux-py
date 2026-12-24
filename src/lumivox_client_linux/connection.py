@@ -16,6 +16,7 @@ from lumivox_core.logger import Logger
 from .wake import Wake
 from .client import Session
 from .config import Config
+from .firmware import Firmware
 from .transport import control
 
 _SERVICE = "_lumivox._tcp.local."
@@ -60,7 +61,15 @@ async def candidates(config: Config) -> AsyncIterator[str]:
             yield url
 
 
-async def connect(config: Config, logger: Logger, token: str, commands: asyncio.Queue[str], manual: bool) -> None:
+async def connect(
+    config: Config,
+    logger: Logger,
+    token: str,
+    commands: asyncio.Queue[str],
+    manual: bool,
+    allowed: tuple[str, str] | None = None,
+) -> None:
+    firmware = Firmware(config, allowed)
     wake = Wake.from_config(config.wake) if config.wake is not None else None
     # Downloads are complete. Native LiveKit can ignore NO_PROXY even for the local pinning bridge.
     # Keep proxies out of the dedicated client process across all grants and reconnects.
@@ -80,7 +89,7 @@ async def connect(config: Config, logger: Logger, token: str, commands: asyncio.
                             while not commands.empty():
                                 commands.get_nowait()
                             initial, manual = manual, False
-                            await Session(config, logger, ws, wake, pin).run(commands, initial)
+                            await Session(config, logger, ws, wake, pin, firmware).run(commands, initial)
                     except (
                         aiohttp.ClientError,
                         OSError,

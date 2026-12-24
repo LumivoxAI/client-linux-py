@@ -227,7 +227,8 @@ async def test_cancel_during_native_start_keeps_loop_live_and_releases_source(
 async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: None) -> None:
     source: asyncio.Queue[client_rtc.PCM] = asyncio.Queue(1)
     admitted = asyncio.Event()
-    events: list[bool] = []
+    events: list[tuple[bool, int]] = []
+    replies: list[tuple[str, int, int, int]] = []
     room_names: list[str] = []
     task = asyncio.create_task(
         client_rtc.converse(
@@ -237,7 +238,8 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
             _noop,
             _noop_state,
             admitted=admitted.set,
-            user_speech=events.append,
+            user_speech=lambda active, sequence: events.append((active, sequence)),
+            reply=lambda *event: replies.append(event),
             room_name=room_names.append,
         )
     )
@@ -248,7 +250,7 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
         other = FakeParticipant()
         other.identity = "a-new-agent"
         room.handlers["participant_connected"](other)
-        packet = SimpleNamespace(participant=agent, data=b"start", topic="lumivox.user_speech", kind=1)
+        packet = SimpleNamespace(participant=agent, data=b"start:1", topic="lumivox.user_speech", kind=1)
         send = room.handlers["data_received"]
         for change in (
             dict(participant=None),
@@ -256,15 +258,40 @@ async def test_only_selected_ready_agent_can_signal_user_speech(fake_livekit: No
             dict(participant=FakeParticipant()),
             dict(kind=0),
             dict(data=b"start!"),
+            dict(data=b"start:0"),
+            dict(data=b"start:01"),
+            dict(data=b"start:12345678901"),
+            dict(data=b"start:1\n"),
             dict(topic="other"),
         ):
             send(SimpleNamespace(**(vars(packet) | change)))
         send(packet)
-        packet.data = b"end"
+        packet.topic = "lumivox.reply"
+        packet.data = b"begin:5"
+        send(SimpleNamespace(**(vars(packet) | {"participant": other})))
+        assert not replies
+        packet.topic = "lumivox.user_speech"
+        packet.data = b"end:2"
         send(packet)
+        packet.data = b"start:1"  # Valid duplicates and reorder are preserved for Session.
+        send(packet)
+        for data, expected in (
+            (b"begin:8", ("begin", 8, 0, 0)),
+            (b"done:8:12:3", ("done", 8, 12, 3)),
+            (b"cancel:9:0:0", ("cancel", 9, 0, 0)),
+        ):
+            packet.topic = "lumivox.reply"
+            packet.data = data
+            send(packet)
+            assert replies[-1] == expected
+        before = len(replies)
+        for data in (b"Begin:8", b"begin:0", b"done:8:0:3", b"done:8:3:0", b"done:08:2:3", b"done:8:2:0 "):
+            packet.data = data
+            send(packet)
+        assert len(replies) == before
         room.handlers["participant_attributes_changed"]({"lumivox.ready": "0"}, agent)
         send(packet)
-        assert events == [True, False]
+        assert events == [(True, 1), (False, 2), (True, 1)]
         assert room_names == ["lumivox-123e4567-e89b-42d3-a456-426614174000"]
     finally:
         task.cancel()
@@ -292,14 +319,18 @@ async def test_publishes_and_plays_only_after_agent_audio_subscription(fake_live
     await source.put(np.array([1, 2], dtype=np.int16))
     played: list[client_rtc.PCM] = []
     states: list[str] = []
+    sent: list[int] = []
 
     with pytest.raises(ConnectionError, match="audio stream ended"):
-        await client_rtc.converse("wss://example.test", "opaque", source, _collect(played), states.append)
+        await client_rtc.converse(
+            "wss://example.test", "opaque", source, _collect(played), states.append, sent=sent.append
+        )
 
     assert source.empty()
     assert len(played) == 1
     np.testing.assert_array_equal(played[0], np.array([9, 10], dtype=np.int16))
     assert states == ["listening"]
+    assert sent == [2]
     assert FakeRTC.rooms[0].disconnected
 
 

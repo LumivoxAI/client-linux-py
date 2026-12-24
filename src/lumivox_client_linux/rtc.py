@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 import asyncio
 from typing import TYPE_CHECKING, cast
@@ -16,6 +17,9 @@ _SIGNALING_TIMEOUT_SECONDS = 20.0
 # Server initialize_process_timeout is 90 s; include signaling and readiness propagation.
 ADMISSION_SECONDS = 95.0
 _AGENT_STATE_ATTRIBUTE = "lk.agent.state"
+_SEQUENCE_RE = re.compile(rb"(?:start|end):([1-9][0-9]{0,9})\Z")
+_REPLY_BEGIN_RE = re.compile(rb"begin:([1-9][0-9]{0,9})\Z")
+_REPLY_RESULT_RE = re.compile(rb"(done|cancel):([1-9][0-9]{0,9}):([1-9][0-9]{0,9}|0):([1-9][0-9]{0,9}|0)\Z")
 
 
 async def converse(
@@ -27,7 +31,9 @@ async def converse(
     *,
     admission_deadline: float | None = None,
     admitted: Callable[[], None] | None = None,
-    user_speech: Callable[[bool], None] | None = None,
+    user_speech: Callable[[bool, int], None] | None = None,
+    reply: Callable[[str, int, int, int], None] | None = None,
+    sent: Callable[[int], None] | None = None,
     room_name: Callable[[str], None] | None = None,
 ) -> None:
     """Publish bounded mono 16 kHz microphone PCM and play audio from the agent.
@@ -63,7 +69,7 @@ async def converse(
     ready = asyncio.Event()
     stopped = asyncio.Event()
     mic_subscribed = asyncio.Event()
-    incoming_tracks: asyncio.Queue[rtc.RemoteAudioTrack] = asyncio.Queue(1)
+    incoming_tracks: asyncio.Queue[tuple[rtc.RemoteParticipant, rtc.RemoteAudioTrack]] = asyncio.Queue()
     ready_agents: dict[str, rtc.RemoteParticipant] = {}
     agent_identity: str | None = None
     last_state: str | None = None
@@ -91,17 +97,29 @@ async def converse(
     def on_data(packet: rtc.DataPacket) -> None:
         participant = packet.participant
         if (
-            user_speech is not None
+            (user_speech is not None or reply is not None)
             and agent_identity is not None
             and not stopped.is_set()
             and participant is not None
             and participant is ready_agents.get(agent_identity)
             and is_agent(participant)
-            and packet.topic == "lumivox.user_speech"
+            and packet.topic in {"lumivox.user_speech", "lumivox.reply"}
             and packet.kind == rtc.DataPacketKind.KIND_RELIABLE
-            and packet.data in (b"start", b"end")
         ):
-            user_speech(packet.data == b"start")
+            if packet.topic == "lumivox.user_speech" and user_speech is not None:
+                match = _SEQUENCE_RE.fullmatch(packet.data)
+                if match is not None:
+                    user_speech(packet.data.startswith(b"start:"), int(match.group(1)))
+            elif packet.topic == "lumivox.reply" and reply is not None:
+                match = _REPLY_BEGIN_RE.fullmatch(packet.data)
+                if match is not None:
+                    reply("begin", int(match.group(1)), 0, 0)
+                    return
+                match = _REPLY_RESULT_RE.fullmatch(packet.data)
+                if match is not None:
+                    turn, speech_end = int(match.group(3)), int(match.group(4))
+                    if (turn == 0) == (speech_end == 0):
+                        reply(match.group(1).decode("ascii"), int(match.group(2)), turn, speech_end)
 
     def on_connected(participant: rtc.RemoteParticipant) -> None:
         if not is_agent(participant):
@@ -129,10 +147,7 @@ async def converse(
         participant: rtc.RemoteParticipant,
     ) -> None:
         if is_agent(participant) and track.kind == rtc.TrackKind.KIND_AUDIO:
-            if incoming_tracks.full():
-                fail()
-            else:
-                incoming_tracks.put_nowait(cast(rtc.RemoteAudioTrack, track))
+            incoming_tracks.put_nowait((participant, cast(rtc.RemoteAudioTrack, track)))
 
     def on_track_unsubscribed(
         track: rtc.Track,
@@ -231,10 +246,14 @@ async def converse(
                     samples_per_channel=pcm.size,
                 )
                 await audio_source.capture_frame(frame)
+                if sent is not None:
+                    sent(pcm.size)
 
         async def receive_agent() -> None:
             while True:
-                track = await incoming_tracks.get()
+                participant, track = await incoming_tracks.get()
+                if participant is not ready_agents.get(agent_identity):
+                    continue
                 stream = rtc.AudioStream(track, sample_rate=16_000, num_channels=1, capacity=50)
                 try:
                     async for event in stream:

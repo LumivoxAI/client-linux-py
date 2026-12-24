@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import aiohttp
-from lumivox_devicelab import AudioDevice, DeviceSnapshot
+from lumivox_devicelab import SourceSpan, AudioDevice, DeviceSnapshot, PlaybackTiming, Xvf3800Session, PlaybackReceipt
 from lumivox_core.logger import Logger
 
 from lumivox_client_linux import client
@@ -16,6 +16,12 @@ from lumivox_client_linux.wake import Wake
 from lumivox_client_linux.audio import Audio
 from lumivox_client_linux.client import Session
 from lumivox_client_linux.config import Config
+
+
+@pytest.fixture(autouse=True)
+def generic_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Xvf3800Session, "is_candidate", Mock(return_value=False))
+    monkeypatch.setattr(Xvf3800Session, "probe", Mock(return_value=None))
 
 
 class _WebSocket:
@@ -172,7 +178,7 @@ async def test_reply_timing_removes_wake_lookahead_and_requires_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = 100.0
-    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
     log = Mock(spec=Logger)
     config = Config.load(tmp_path / "test.toml")
     wake = Mock(spec=Wake)
@@ -181,20 +187,35 @@ async def test_reply_timing_removes_wake_lookahead_and_requires_acceptance(
     speech = np.full(3200, 4000, dtype=np.int16)
     quiet = np.zeros(4800, dtype=np.int16)
     wake.process.return_value = [(speech, True, True), (quiet[:1600], False, True)]
+    session.audio.span = SourceSpan(1, 1, 0, 24000, 48000, 99_500_000_000, None, 0, 0)
     await session.capture(np.concatenate([speech, quiet]))
     await session.source.get()
+    timing = session._latency
+    timing.positions.sent(session.source.dequeued, speech.size)
+    monkeypatch.setattr("lumivox_client_linux.latency.time", SimpleNamespace(monotonic_ns=lambda: int(now * 1e9)))
+    timing.remote(True, 1)
+    timing.remote(False, 1)
+    timing.reply("begin", 1, 0, 0)
     session.audio._started = True
     now = 100.2
     await session.play(quiet[:160])
     await session.play(speech[:160])  # No playback route yet.
     log.info.assert_not_called()
-    session.audio._speaker = Mock()
+    speaker = Mock()
+    session.audio._speaker = speaker
+    speaker.submit_tracked.return_value = PlaybackReceipt(1, 0, 160)
+    speaker.timing.return_value = PlaybackTiming(1, 160, 160, 160, 101_030_000_000, None, 0, 0)
     now = 101.0
     await session.play(speech[:160])
     await session.play(speech[160:320])
+    timing.reply("done", 1, 1, 1)
+    async with asyncio.timeout(1):
+        while not log.info.called:
+            await asyncio.sleep(0.001)
     log.info.assert_called_once()
     assert log.info.call_args.args == ("turn_latency",)
-    assert log.info.call_args.kwargs["local_speech_end_to_accept_ms"] == 1300
+    assert log.info.call_args.kwargs["local_speech_end_to_accept_ms"] == 1300.1
+    assert log.info.call_args.kwargs["estimated_response_ms"] == 1330.1
     assert log.info.call_args.kwargs["mic_queue_ms"] == 300
     assert log.info.call_args.kwargs["mic_queue_at_speech_end_ms"] == 500
 
@@ -245,7 +266,7 @@ async def test_capture_restart_reports_safe_reason(tmp_path: Path, monkeypatch: 
 )
 async def test_live_deadline_and_termination(mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     now = 100.0
-    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
     log = Mock(spec=Logger)
     config = Config.load(tmp_path / "test.toml")
     config.follow_up = 1.0
@@ -268,7 +289,7 @@ async def test_live_deadline_and_termination(mode: str, tmp_path: Path, monkeypa
     async def media(*args: Any, **kwargs: Any) -> None:
         kwargs["admitted"]()
         session.deadline = now + 1
-        kwargs["user_speech"](True)
+        kwargs["user_speech"](True, 1)
         assert session._expires() == now + 1  # Not live yet.
         session.source.live = True
         session.last_sound = now

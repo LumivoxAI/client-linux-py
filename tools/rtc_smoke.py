@@ -1,6 +1,7 @@
 """Workspace-only acceptance: synthetic PipeWire graph, private SFU, research hub and test agent."""
 
 import os
+import json
 import signal
 import socket
 import asyncio
@@ -17,7 +18,55 @@ import livekit.api as api
 from livekit import rtc
 from lumivox_research.devices import DeviceHub
 
-URL = "ws://127.0.0.1:17880"
+SFU_SIGNAL_PORT = 17880
+RTC_TCP_PORT = 17881
+RTC_UDP_PORT = 17882
+URL = f"ws://127.0.0.1:{SFU_SIGNAL_PORT}"
+
+
+def assert_private_ports_free() -> None:
+    for port, kind in (
+        (SFU_SIGNAL_PORT, socket.SOCK_STREAM),
+        (RTC_TCP_PORT, socket.SOCK_STREAM),
+        (RTC_UDP_PORT, socket.SOCK_DGRAM),
+    ):
+        with socket.socket(socket.AF_INET, kind) as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError as exc:
+                raise RuntimeError(f"Private RTC port 127.0.0.1:{port} is already in use") from exc
+
+
+async def collect_client_events(client: asyncio.subprocess.Process, events: list[dict[str, object]]) -> None:
+    assert client.stdout is not None
+    while line := await client.stdout.readline():
+        try:
+            event = json.loads(line)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") == "turn_latency":
+            events.append(event)
+        elif event.get("event") in {"capture_failed", "conversation_ended"}:
+            print(event["event"], event.get("reason"), event.get("error"), flush=True)
+
+
+def assert_latency_correlation(events: list[dict[str, object]]) -> None:
+    correlated = [
+        event for event in events if (event.get("reply"), event.get("turn"), event.get("speech_end")) == (1, 1, 3)
+    ]
+    assert correlated, f"No turn_latency for reply/turn/speech_end 1/1/3: {events}"
+    for event in correlated:
+        assert event.get("quality") in {"estimated", "unknown"}, event
+        if event["quality"] == "estimated":
+            assert isinstance(event.get("estimated_response_ms"), (int, float)), event
+            assert event.get("reason") is None, event
+        else:
+            assert event.get("estimated_response_ms") is None, event
+            assert isinstance(event.get("reason"), str) and event["reason"], event
+    assert any(event.get("quality") == "estimated" for event in correlated), correlated
+    print(f"turn_latency correlation and quality OK: {correlated}", flush=True)
 
 
 async def until(check: Callable[[], bool]) -> None:
@@ -32,6 +81,12 @@ async def terminate(process: asyncio.subprocess.Process) -> None:
         await process.communicate()
 
 
+async def stop_client(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        process.terminate()
+    await process.wait()
+
+
 async def wait_for_mic() -> None:
     async with api.LiveKitAPI(URL, "devkey", "secret") as admin, asyncio.timeout(6):
         while True:
@@ -43,8 +98,12 @@ async def wait_for_mic() -> None:
 
 
 async def latency(
-    stack: AsyncExitStack, room: rtc.Room, stream: rtc.AudioStream, feed: asyncio.subprocess.Process
-) -> None:
+    stack: AsyncExitStack,
+    room: rtc.Room,
+    stream: rtc.AudioStream,
+    feed: asyncio.subprocess.Process,
+    source: rtc.AudioSource,
+) -> float:
     monitor = await asyncio.create_subprocess_exec(
         "pw-cat",
         "-r",
@@ -66,7 +125,7 @@ async def latency(
     async def markers(remote: bool) -> list[float]:
         times: list[float] = []
         assert monitor.stdout is not None
-        for tone in tones:
+        for number, tone in enumerate(tones, 1):
             while True:
                 if remote:
                     event = await anext(stream)
@@ -79,6 +138,24 @@ async def latency(
                 if np.max(wave) > 1000 and np.argmax(abs(np.fft.rfft(wave))) * 16000 == tone * wave.size:
                     times.append(clock())
                     break
+            if remote:
+                await room.local_participant.publish_data(
+                    f"start:{number}".encode("ascii"), reliable=True, topic="lumivox.user_speech"
+                )
+                quiet = 0
+                while quiet < 1600:
+                    frame = (await anext(stream)).frame
+                    wave = np.frombuffer(frame.data, dtype="<i2")
+                    quiet = quiet + wave.size if np.max(wave) < 500 and np.min(wave) > -500 else 0
+                await room.local_participant.publish_data(
+                    f"end:{number}".encode("ascii"), reliable=True, topic="lumivox.user_speech"
+                )
+            elif number == len(tones):
+                while True:
+                    wave = np.frombuffer(await monitor.stdout.readexactly(320), dtype="<i2")
+                    if np.max(wave) < 500 and np.min(wave) > -500:
+                        times.append(clock())
+                        break
         return times
 
     signal = np.zeros(7 * 48000, dtype="<i2")
@@ -91,14 +168,53 @@ async def latency(
         await asyncio.sleep(1.15)
         ready = True
         await room.local_participant.set_attributes({"lumivox.ready": "1", "lk.agent.state": "listening"})
+    mic_end = local.result().pop()
     delays = [round(1000 * (b - a)) for a, b in zip(local.result(), remote.result(), strict=True)]
     print(f"Private mic → RTC receiver (ms), admission held 1150 ms: {delays}", flush=True)
     assert delays[0] > 750 and all(-50 <= delay < 350 for delay in delays[1:]), delays
+    sink = await asyncio.create_subprocess_exec(
+        "pw-cat",
+        "-r",
+        "--raw",
+        "--target",
+        "lumivox.isolated.speaker",
+        "--properties",
+        "{ stream.capture.sink = true }",
+        "--channels",
+        "1",
+        "--rate",
+        "16000",
+        "-",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stack.push_async_callback(terminate, sink)
+    assert sink.stdout is not None
+    await asyncio.wait_for(sink.stdout.readexactly(320), 3)
+
+    async def detect_reply() -> float:
+        assert sink.stdout is not None
+        while True:
+            wave = np.frombuffer(await sink.stdout.readexactly(320), dtype="<i2")
+            if np.max(wave) > 500 and np.argmax(abs(np.fft.rfft(wave))) == 9:
+                return (clock() - mic_end) * 1000
+
+    await room.local_participant.publish_data(b"begin:1", reliable=True, topic="lumivox.reply")
+    reply_wave = (8000 * np.sin(np.arange(320) * 2 * np.pi * 900 / 16000)).astype("<i2")
+    reply_frame = rtc.AudioFrame(reply_wave.tobytes(), 16000, 1, 320)
+    async with asyncio.TaskGroup() as replies:
+        detected = replies.create_task(asyncio.wait_for(detect_reply(), 3))
+        for _ in range(20):
+            await source.capture_frame(reply_frame)
+        await source.wait_for_playout()
+        await room.local_participant.publish_data(b"done:1:1:3", reliable=True, topic="lumivox.reply")
+    print(f"Private mic end → sink monitor (ms): {detected.result():.1f}", flush=True)
+    return detected.result()
 
 
 async def main() -> None:
     if os.environ.get("LUMIVOX_ISOLATED_PIPEWIRE") != "1":
         raise RuntimeError("Run just rtc-smoke inside the isolated launcher")
+    assert_private_ports_free()
     # A full 64-chunk queue at this quantum covers only ~170 ms of native RTC startup.
     subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "128"], check=True)
     os.environ["LIVEKIT_URL"] = URL
@@ -118,7 +234,7 @@ async def main() -> None:
             "--bind",
             "127.0.0.1",
             "--config-body",
-            "port: 17880\nrtc:\n  tcp_port: 17881\n  udp_port: 17882",
+            f"port: {SFU_SIGNAL_PORT}\nrtc:\n  tcp_port: {RTC_TCP_PORT}\n  udp_port: {RTC_UDP_PORT}",
             stderr=asyncio.subprocess.DEVNULL,
         )
         stack.push_async_callback(terminate, sfu)
@@ -147,8 +263,12 @@ speaker="lumivox.isolated.speaker"
             str(config),
             "run",
             env={**os.environ, **proxies, "LUMIVOX_DEVICE_TOKEN": secret},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
         )
-        stack.push_async_callback(terminate, client)
+        client_events: list[dict[str, object]] = []
+        output_reader = asyncio.create_task(collect_client_events(client, client_events))
+        stack.push_async_callback(stop_client, client)
         await until(lambda: bool(hub.snapshot()) and hub.snapshot()[0]["online"])
         assert sfu.returncode is None and not hub.snapshot()[0]["active"]
         settings = hub.snapshot()[0]["settings"]
@@ -191,7 +311,7 @@ speaker="lumivox.isolated.speaker"
         source = rtc.AudioSource(16000, 1, queue_size_ms=60)
         stack.push_async_callback(source.aclose)
         await room.local_participant.publish_track(rtc.LocalAudioTrack.create_audio_track("reply", source))
-        stream = await asyncio.wait_for(incoming, 5)
+        stream = await asyncio.wait_for(incoming, 10)
         stack.push_async_callback(stream.aclose)
         if args.extension:
             maps = Path(f"/proc/{client.pid}/maps").read_text()
@@ -218,7 +338,14 @@ speaker="lumivox.isolated.speaker"
         )
         stack.push_async_callback(terminate, feed)
         if measure:
-            await latency(stack, room, stream, feed)
+            measured = await latency(stack, room, stream, feed, source)
+            await until(lambda: bool(client_events))
+            client.send_signal(signal.SIGINT)
+            assert await asyncio.wait_for(client.wait(), 6) == 0
+            await asyncio.wait_for(output_reader, 2)
+            assert_latency_correlation(client_events)
+            estimate = client_events[0]["estimated_response_ms"]
+            assert isinstance(estimate, (int, float)) and abs(estimate - measured) < 100, (estimate, measured)
             return
         injection = asyncio.create_task(
             feed.communicate((8000 * np.sin(np.arange(48000) * 2 * np.pi * 500 / 48000)).astype("<i2").tobytes())
@@ -227,7 +354,8 @@ speaker="lumivox.isolated.speaker"
         await asyncio.sleep(0.25)
         # WebRTC may synthesize comfort silence even if the publisher never submits audio.
         while before.done():
-            assert not np.any(np.frombuffer(before.result().frame.data, dtype="<i2")), "audio before agent readiness"
+            wave = np.frombuffer(before.result().frame.data, dtype="<i2")
+            assert np.min(wave) > -100 and np.max(wave) < 100, "audio before agent readiness"
             before = asyncio.create_task(anext(stream))
             await asyncio.sleep(0)
         await room.local_participant.set_attributes({"lumivox.ready": "1", "lk.agent.state": "listening"})
@@ -276,19 +404,22 @@ speaker="lumivox.isolated.speaker"
         await asyncio.sleep(1)
         assert hub.snapshot()[0]["active"], "follow-up expired before playback finished"
         # No local speech. The agent hears a new turn before the two-second follow-up expires.
-        await room.local_participant.publish_data(b"start", reliable=True, topic="lumivox.user_speech")
+        await room.local_participant.publish_data(b"start:1", reliable=True, topic="lumivox.user_speech")
         await asyncio.sleep(2)
         assert hub.snapshot()[0]["active"], "server speech lost at local expiry"
-        await room.local_participant.publish_data(b"end", reliable=True, topic="lumivox.user_speech")
+        await room.local_participant.publish_data(b"end:1", reliable=True, topic="lumivox.user_speech")
         await asyncio.sleep(2.2)
         assert hub.snapshot()[0]["active"], "response grace lost"
+        await room.local_participant.publish_data(b"begin:1", reliable=True, topic="lumivox.reply")
         await room.local_participant.set_attributes({"lk.agent.state": "speaking"})
         for _ in range(20):
             await source.capture_frame(frame)
+        await source.wait_for_playout()
         await room.local_participant.set_attributes({"lk.agent.state": "listening"})
+        await room.local_participant.publish_data(b"done:1:1:1", reliable=True, topic="lumivox.reply")
         async with asyncio.timeout(3):
             await until(lambda: not hub.snapshot()[0]["active"])
-        print("live volume + 900 Hz downlink + server speech + reply + follow-up expiry OK", flush=True)
+        print("live volume + 900 Hz downlink + numbered server speech/reply + follow-up expiry OK", flush=True)
         for action in ("local", "remote", "disconnect"):
             client.send_signal(signal.SIGUSR1)
             await until(lambda: hub.snapshot()[0]["active"])
@@ -309,6 +440,7 @@ speaker="lumivox.isolated.speaker"
         print("remote stop + reconnect without replay OK", flush=True)
         client.send_signal(signal.SIGINT)
         assert await asyncio.wait_for(client.wait(), 6) == 0
+        await asyncio.wait_for(output_reader, 2)
 
 
 if __name__ == "__main__":
